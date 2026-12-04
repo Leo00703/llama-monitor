@@ -461,22 +461,27 @@ def wait_health(url: str, timeout: float) -> bool:
 
 
 def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
-    global _preset_id, _panel_token, _panel_browser_url
+    global _preset_id, _panel_token
+    # (#166) the poll URL is pinned to the one the panel actually BOUND at
+    # boot: uvicorn binds at startup and nothing re-binds while it runs, so
+    # following a Settings-saved panel.host/port/TLS change to the dead new
+    # address reported a healthy panel "unreachable" and made "Open panel"
+    # open a dead URL. Token is the only field the panel reads live per
+    # request (#92 gate / #146 rotation) — that one is re-read every poll;
+    # host/port/TLS apply on the next launch (README says so).
+    base = panel_url(config)
     last = object()
     fails = 0
     while not _stop.is_set():
-        # (#146) re-read config.json every poll: a panel-token rotation or a
-        # host/port/TLS change while running must not leave the tray pinned
-        # to boot values (the stale token made a 401 JSON parse as the
-        # "stopped" state on a running server). A small local file read is
-        # fine — #106 O6 only banned the extra GET /api/config.
+        # (#146) re-read config.json every poll for the token: a rotation
+        # must not leave the tray on the boot token (a stale token made a
+        # 401 JSON parse as the "stopped" state on a running server). A
+        # small local file read is fine — #106 O6 only banned the extra
+        # GET /api/config.
         try:
-            cfg = load_config()
-            _panel_token = cfg.panel.token.strip()
-            base = panel_url(cfg)
-            _panel_browser_url = base  # "Open panel" follows the new port too
+            _panel_token = load_config().panel.token.strip()
         except Exception:
-            cfg, base = config, panel_url(config)  # keep the last good view
+            pass  # keep the last good token
         try:
             # one call per poll (#106 O6): /api/state carries
             # active_preset_id — the old second GET /api/config every 2 s
@@ -521,7 +526,8 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
                     last = key
                 _notify("Panel unreachable",
                         f"no answer from {base} for {fails * int(POLL_INTERVAL)} s — "
-                        "the panel port/host/token may have changed; restart llama-monitor")
+                        "the panel process may have died; restart llama-monitor "
+                        "(host/port/TLS changes in Settings apply on the next launch)")
         _stop.wait(POLL_INTERVAL)
 
 
