@@ -607,12 +607,24 @@ class LlamaServerManager:
                 self._terminate(proc)
                 self._kill_pids(tree)
                 break
+        if self._proc is not proc:
+            # (#167) generation guard: a newer start() has already replaced
+            # self._proc (or stop() cleared it) — this monitor is reaping the
+            # PREVIOUS generation. The current owner drives the state now;
+            # clearing _port/_external_pid/_preset_id here would clobber the
+            # new server and flag it stopped/crashed (psutil can observe the
+            # old pid gone before this monitor's proc.wait() resumes).
+            return
         if ready and proc.returncode is None:
             self._state = ServerState.RUNNING
             self._error = ""
             self._publish_log("[panel] server is up and accepting connections")
             self._publish_state()
         code = await proc.wait()
+        if self._proc is not proc:
+            # (#167) the wait() above may have yielded past a newer
+            # start()/stop() — re-check before touching any state.
+            return
         self._port = None
         self._external_pid = None
         self._preset_id = None
