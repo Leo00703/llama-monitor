@@ -321,13 +321,14 @@ For Windows there is a single-file `.exe` that runs the whole panel in the
 system tray — no console, no browser tab needed for the panel itself. The tray
 icon mirrors the server state (colored status dot + tooltip) and its menu has
 **Open panel**, **Start / Stop server**, and **Quit**. It polls the panel every
-2 s and re-reads the saved config each poll, so changing the panel port or
-rotating the panel token in Settings is picked up within seconds (the icon and
-**Open panel** follow); a token-gated panel shows as its own error state rather
-than a false "stopped", and after ~20 s of silence the icon reports **panel
-unreachable — restart llama-monitor** with a notification. Start waits up to
-2 min for a cold model load; Stop follows the server's 10 s graceful + 5 s
-force-kill budget. The panel is embedded in
+2 s and re-reads the saved config each poll, so a rotated **panel token** is
+picked up within seconds (a token-gated panel shows as its own error state
+rather than a false "stopped"); the tray keeps polling the address the panel
+bound at launch, so **panel host / port / TLS changes in Settings apply on the
+next launch** of llama-monitor. After ~20 s of silence the icon reports
+**panel unreachable — restart llama-monitor** with a notification. Start waits
+up to 2 min for a cold model load; Stop follows the server's 10 s graceful +
+5 s force-kill budget. The panel is embedded in
 the same process (uvicorn in a daemon thread) on the configured
 `panel.host:panel.port`, so OpenAI-compatible proxying works exactly as above.
 
