@@ -387,6 +387,11 @@ class MetricsCollector:
                     busy = bool(s.get("is_processing"))
                     n_prompt = int(s.get("n_prompt_tokens") or 0)
                     nt = s.get("next_token")
+                    if isinstance(nt, list) and nt and isinstance(nt[0], dict):
+                        # current llama.cpp wraps next_token as a one-element
+                        # array (server-context.cpp to_json); older builds
+                        # return the object directly — accept both (#195)
+                        nt = nt[0]
                     n_decoded = int(nt.get("n_decoded") or 0) if isinstance(nt, dict) else None
                     # n_prompt_tokens persists after the request finishes (the
                     # server keeps the last value), so report it even when idle.
