@@ -103,7 +103,10 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   puts it on the clipboard one flag per line — paste-ready as a single pending
   command for cmd, PowerShell, or bash (a small shell selector picks the
   line-continuation character) — so the same setup can be started from a
-  terminal.
+  terminal. While a server is up, a **Chat UI** button opens the built-in
+  llama.cpp chat (Llama Chat, served at the server's root URL on recent
+  builds) in a new tab — hidden when the server is stopped or was launched
+  with `--no-ui`.
 - **Presets** — full CRUD on launch configurations, stored as *semantic*
   settings (never raw CLI strings). The dashboard's preset dropdown switches
   the **active** preset live and persists it — the tray's Start server and the
@@ -136,7 +139,12 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   an external MTP GGUF when a drafter model is set (for targets that ship
   no built-in head). Concurrency is per preset too:
   parallel slots (`-np`, **auto** by default), continuous batching
-  and the unified KV buffer, each auto / on / off.
+  and the unified KV buffer, each auto / on / off. Memory placement for
+  models with huge n-gram / PLE lookup tables (e.g. Qwen3.8-Flash-Next) is
+  a preset field as well: `--lazy-mode` keeps those tables on SSD and reads
+  them on demand (auto / on / off — pair **on** with load mode **none** to
+  keep the model weights in RAM while the tables stay on disk), and the
+  load-mode select offers `auto`, the current llama.cpp default.
 - **Resource monitoring** — CPU (per-core), RAM, and one card per detected GPU
   (utilization, VRAM, temperature, power draw) via `nvidia-smi`; with no
   NVIDIA GPU in sight (Apple Silicon, AMD, CPU-only) the GPU cards are
