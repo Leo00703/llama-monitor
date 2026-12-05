@@ -276,7 +276,10 @@ class AppConfig(BaseModel):
 
     llama_server_exe: str = ""
     models_root: str = ""
-    default_server_port: int = Field(8080, ge=1, le=65535)
+    # 9931 = llama.cpp's default server port since b11521 (was 8080; #187).
+    # Existing saved configs keep their stored value — only the field default
+    # for a config that lacks the key changes.
+    default_server_port: int = Field(9931, ge=1, le=65535)
     panel: PanelSettings = Field(default_factory=PanelSettings)
     active_preset_id: str = ""
     energy_price_eur_kwh: float = 0.20

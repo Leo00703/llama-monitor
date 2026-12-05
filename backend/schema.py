@@ -190,7 +190,9 @@ class LaunchSettings(BaseModel):
     # the panel proxy; set 0.0.0.0 here on purpose to expose inference on
     # the LAN directly
     host: str = "127.0.0.1"
-    port: int = Field(8080, ge=1, le=65535)
+    # 9931 = llama.cpp's default server port since b11521 (was 8080; #187) —
+    # the default for NEW presets only; saved presets keep their stored port.
+    port: int = Field(9931, ge=1, le=65535)
     api_key: str = ""
     jinja: bool = True
     reasoning_preserve: bool = False

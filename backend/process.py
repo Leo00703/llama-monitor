@@ -203,7 +203,9 @@ class LlamaServerManager:
             port = self._port_from_args(args) or self._get_config().default_server_port
             host = self._host_from_args(args) or "127.0.0.1"
             # off the event loop: net_connections is a full-system scan
-            # (#106 O5). _llama_server_port is a single-pid query — stays inline.
+            # (#106 O5). _llama_server_port is a single-pid name/cmdline query
+            # (the #187 socket-table resolution lives in _find_external_server,
+            # which _detect_external already runs off the loop) — stays inline.
             pid = await asyncio.to_thread(self._pid_on_port, port)
             if pid is not None:
                 # If the occupant is a llama-server on exactly that port, adopt
@@ -800,8 +802,13 @@ class LlamaServerManager:
 
     @staticmethod
     def _llama_server_port(pid: int) -> Optional[int]:
-        """The --port flag of a llama-server process (llama.cpp default 8080),
-        or None if the pid is not a llama-server."""
+        """The port of a llama-server process, or None if the pid is not one.
+
+        The explicit --port flag, else llama.cpp's default port — 9931 since
+        b11521 (was 8080; #187). Deliberately no socket scan here: the inline
+        call sites use the None-check as a name test, and net_connections is
+        a full-system scan (#106 O5); real-port resolution for adoption lives
+        in _find_external_server, which runs off the event loop."""
         try:
             p = psutil.Process(pid)
             name = (p.name() or "").lower()
@@ -812,13 +819,42 @@ class LlamaServerManager:
             cmdline = p.cmdline()
         except (psutil.Error, OSError):
             return None
-        port = 8080  # llama.cpp default
         for i, arg in enumerate(cmdline):
             if arg == "--port" and i + 1 < len(cmdline):
                 with contextlib.suppress(ValueError):
-                    port = int(cmdline[i + 1])
-                break
-        return port
+                    return int(cmdline[i + 1])
+        return 9931  # llama.cpp default port since b11521 (#187)
+
+    @staticmethod
+    def _cmdline_port(pid: int) -> Optional[int]:
+        """The explicit --port value of a process cmdline, or None when the
+        flag is absent / does not parse / the pid is gone. Callers have
+        already name-checked the pid (llama-server)."""
+        try:
+            cmdline = psutil.Process(pid).cmdline()
+        except (psutil.Error, OSError):
+            return None
+        for i, arg in enumerate(cmdline):
+            if arg == "--port" and i + 1 < len(cmdline):
+                with contextlib.suppress(ValueError):
+                    return int(cmdline[i + 1])
+        return None
+
+    @staticmethod
+    def _listening_port(pid: int) -> Optional[int]:
+        """Best-effort: the TCP port this pid listens on (#187). FULL-SYSTEM
+        net_connections scan — call only off the event loop (#106 O5). psutil
+        can miss listeners (#95 quirk), so None is not fatal: the caller
+        keeps its constant fallback. First LISTEN match wins (a dual-stack
+        bind reports the same port twice)."""
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if (conn.pid == pid and conn.status == psutil.CONN_LISTEN
+                        and conn.laddr is not None):
+                    return conn.laddr.port
+        except (psutil.Error, OSError):
+            pass
+        return None
 
     @classmethod
     def _find_external_server(cls) -> Optional[tuple[int, int]]:
@@ -830,9 +866,17 @@ class LlamaServerManager:
                     name = name[:-4]
                 if name != "llama-server":
                     continue
-                port = cls._llama_server_port(p.pid)
-                if port is not None:
-                    return p.pid, port
+                if cls._llama_server_port(p.pid) is None:
+                    continue  # died / renamed between the scan and this query
+                # (#187) No explicit --port (a manual launch may rely on the
+                # upstream default or an env var like LLAMA_ARG_PORT): resolve
+                # the real listening port from the socket table — this whole
+                # scan runs off the event loop — else fall back to 9931.
+                # (`not port` also treats a literal `--port 0` as unset.)
+                port = cls._cmdline_port(p.pid)
+                if not port:
+                    port = cls._listening_port(p.pid) or 9931
+                return p.pid, port
             except (psutil.Error, OSError):
                 continue
         return None

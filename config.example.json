@@ -1,7 +1,7 @@
 {
   "llama_server_exe": "llama-server",
   "models_root": "~/models",
-  "default_server_port": 8080,
+  "default_server_port": 9931,
   "panel": {
     "host": "127.0.0.1",
     "port": 8000,

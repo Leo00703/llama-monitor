@@ -3,7 +3,7 @@
 Fires N simultaneous streaming /v1/chat/completions requests directly at the
 server (no UI, no panel proxy) and measures whether they run in parallel.
 
-Usage:  python parallel-test.py http://127.0.0.1:8080 [N] [--api-key KEY]
+Usage:  python parallel-test.py http://127.0.0.1:9931 [N] [--api-key KEY]
         (a --api-key-protected server needs the key on everything but /health;
         env LLAMA_MONITOR_TEST_API_KEY also works)
 

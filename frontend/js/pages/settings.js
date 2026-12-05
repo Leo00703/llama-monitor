@@ -46,7 +46,7 @@ const Settings = {
       const cfg = await API.get("/api/config");
       document.getElementById("set-exe").value = cfg.llama_server_exe || "";
       document.getElementById("set-root").value = cfg.models_root || "";
-      document.getElementById("set-port").value = cfg.default_server_port || 8080;
+      document.getElementById("set-port").value = cfg.default_server_port || 9931;
       const panel = cfg.panel || {};
       document.getElementById("set-phost").value = panel.host || "127.0.0.1";
       document.getElementById("set-pport").value = panel.port || 8000;
@@ -171,7 +171,7 @@ const Settings = {
       update_check_minutes: parseInt(document.getElementById("set-update-interval").value, 10) || 0,
       llama_server_exe: P(val("set-exe")),
       models_root: P(val("set-root")),
-      default_server_port: parseInt(document.getElementById("set-port").value, 10) || 8080,
+      default_server_port: parseInt(document.getElementById("set-port").value, 10) || 9931,
       panel: {
         host: document.getElementById("set-phost").value.trim() || "127.0.0.1",
         port: parseInt(document.getElementById("set-pport").value, 10) || 8000,
