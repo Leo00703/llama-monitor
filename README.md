@@ -274,7 +274,7 @@ in-app **Settings** page (which shows the data directory in use):
 | --- | --- |
 | `llama_server_exe` | Path to the `llama-server` executable (or a bare name found in `PATH`) |
 | `models_root` | Root folder scanned for `.gguf` models; preset model paths are relative to it |
-| `default_server_port` | Port assumed for external/ready checks when nothing else is known |
+| `default_server_port` | Port assumed for external/ready checks when nothing else is known (default `9931` — llama.cpp's default server port since b11521; an adopted external server without `--port` gets its real port resolved from the socket table) |
 | `panel.host` / `panel.port` | Bind address/port of the panel itself (default `127.0.0.1:8000` — local only; set `0.0.0.0` to reach it over the LAN / Tailscale) |
 | `panel.token` | Optional panel access token: when set, every API, proxy and WebSocket request must carry it (the browser asks once). Keep one set before binding a non-loopback address |
 | `panel.tls_cert` / `panel.tls_key` | Optional PEM cert + key paths — serve the panel over HTTPS (needed for PWA installs over LAN/tailscale; empty = plain http) |
@@ -319,8 +319,8 @@ streaming requests, then reports **PARALLEL** or **SERIALIZED**. A server
 started with an API key needs the same key for everything but `/health`:
 
 ```bash
-python tools/parallel-test.py http://127.0.0.1:8080 2
-python tools/parallel-test.py http://127.0.0.1:8080 2 --api-key YOUR_KEY
+python tools/parallel-test.py http://127.0.0.1:9931 2
+python tools/parallel-test.py http://127.0.0.1:9931 2 --api-key YOUR_KEY
 ```
 
 ## Tray launcher (Windows .exe)
