@@ -169,9 +169,11 @@ const Presets = {
     document.getElementById("pf-draft-label").textContent = primary === "draft-mtp"
       ? "MTP model (--spec-draft-model, optional — empty = built-in head)"
       : "Drafter model (--spec-draft-model)";
-    // confidence early-stop (--spec-draft-p-min): DSpark and DFlash/DFlash2
+    // confidence early-stop (--spec-draft-p-min): the DFlash-family types
+    // (dflash / dspark / dflash2 / lilicorr) all honour it (#189)
     document.getElementById("pf-dconfwrap").classList.toggle(
-      "hidden", primary !== "draft-dspark" && primary !== "draft-dflash"
+      "hidden", !["draft-dflash", "draft-dspark", "draft-dflash2",
+                  "draft-lilicorr"].includes(primary)
     );
     const show = (id, t) => document.getElementById(id).classList.toggle("hidden", !ngrams.has(t));
     show("pf-ng-simple-params", "ngram-simple");

@@ -14,14 +14,17 @@ from typing import Optional
 
 from .base import Technique
 from .dflash import TECHNIQUE as _DFLASH
+from .dflash2 import TECHNIQUE as _DFLASH2
 from .dspark import TECHNIQUE as _DSPARK
 from .draft_simple import TECHNIQUE as _DRAFT_SIMPLE
 from .eagle3 import TECHNIQUE as _EAGLE3
+from .lilicorr import TECHNIQUE as _LILICORR
 from .mtp import TECHNIQUE as _MTP
 
 TECHNIQUES: dict[str, Technique] = {
     t.spec_type: t
-    for t in (_MTP, _DFLASH, _DSPARK, _DRAFT_SIMPLE, _EAGLE3)
+    for t in (_MTP, _DFLASH, _DFLASH2, _DSPARK, _LILICORR,
+              _DRAFT_SIMPLE, _EAGLE3)
 }
 
 

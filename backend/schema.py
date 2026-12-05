@@ -20,6 +20,8 @@ SPEC_TYPES = [
     "draft-mtp",
     "draft-dflash",
     "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
     "ngram-simple",
     "ngram-map-k",
     "ngram-map-k4v",
@@ -34,6 +36,8 @@ DRAFT_TYPES = (
     "draft-mtp",
     "draft-dflash",
     "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
 )
 # ngram types (stateless lookup tables; no drafter needed). Order = the
 # server's fixed speculator priority (ngram-simple is tried first, ...).
@@ -75,9 +79,10 @@ class SpecSettings(BaseModel):
     draft_model: str = ""  # path relative to models_root
     draft_n_max: int = 3
     draft_n_min: int = 0
-    # DSpark / DFlash: min acceptance confidence for block truncation
-    # (--spec-draft-p-min); 0 = off. Emitted when spec_type is draft-dspark
-    # or draft-dflash (DFlash2 honours the generic early-stop too).
+    # DFlash family: min acceptance confidence for block truncation
+    # (--spec-draft-p-min); 0 = off. Emitted for the DFlash-family types
+    # (draft-dflash / draft-dspark / draft-dflash2 / draft-lilicorr — each
+    # honours the generic early-stop with its own head's probability).
     draft_conf_min: float = 0.0
     ngram_simple: NgramLookupSettings = Field(default_factory=NgramLookupSettings)
     ngram_map_k: NgramLookupSettings = Field(default_factory=NgramLookupSettings)

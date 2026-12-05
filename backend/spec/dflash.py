@@ -5,12 +5,11 @@ a single forward pass, injecting the target's hidden states into its
 attention. --spec-draft-n-max is clamped by llama.cpp to the draft
 model's trained block size.
 
-DFlash2 (llama.cpp #27342) extends this with grouped dynamic depthwise
-convolution + a candidate selector. There is NO separate --spec-type:
-llama.cpp auto-detects DFlash2 from the draft checkpoint itself, so the
-same `draft-dflash` type + `--spec-draft-model` covers both DFlash1 and
-DFlash2 drafts (on a build that includes #27342). DFlash2 also honours
-the generic --spec-draft-p-min early-stop.
+DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on
+the block; `draft-dflash` runs each of them with the driver of its head.
+The explicit types (#32016 split) must match the draft's head — on a
+mismatch, speculative decoding is not initialized. Without --spec-type,
+the type is detected from the draft model itself.
 """
 
 from __future__ import annotations
@@ -38,8 +37,9 @@ TECHNIQUE = _DFlash(
     label="draft-dflash",
     description=(
         "Block-diffusion draft; emits a whole token block per forward pass. "
-        "DFlash2 is auto-detected from the checkpoint (no separate type). "
-        "n-max is clamped to the draft's trained block size."
+        "Runs any DFlash-backbone draft with its head's driver — the explicit "
+        "dflash2/dspark/lilicorr types must match the head. n-max is clamped "
+        "to the draft's trained block size."
     ),
     drafter=DRAFTER_REQUIRED,
     extra_fields=("draft_conf_min",),

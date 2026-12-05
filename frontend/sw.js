@@ -33,7 +33,7 @@
      v5 (#184/#185): preset form gains the --lazy-mode field + load-mode
      "auto", the dashboard gains the Chat UI button — wipes precaches still
      holding the old shell. */
-const CACHE = "llama-monitor-v6";
+const CACHE = "llama-monitor-v7";
 const SHELL = [
   "/",
   "/css/style.css",
