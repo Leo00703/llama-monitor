@@ -115,7 +115,8 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   `llama-server` flags at launch time, and validates them against the actually
   installed version via `llama-server --help` — unknown flags are reported as
   warnings instead of blocking the start. Speculative decoding is organized
-  per technique (MTP, DFlash, DSpark, draft-simple, EAGLE-3), and any
+  per technique (MTP, DFlash, DFlash2, DSpark, LiliCorr, draft-simple,
+  EAGLE-3), and any
   draft-model type can be **combined with any number of ngram fallbacks**
   (`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`,
   `ngram-cache`) — or the ngram fallbacks can run **on their own, with no
@@ -127,14 +128,16 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   ngram type has its own tunable lookup parameters (size-n / size-m /
   min-hits, or n-match / n-min / n-max for `ngram-mod`), shown in the editor
   only when that type is checked. Types the installed build doesn't document
-  are greyed out in the editor and blocked at launch with a clear message. **DFlash also covers DFlash2**: since
-  [llama.cpp #27342](https://github.com/ggml-org/llama.cpp/pull/27342) the
-  DFlash2 checkpoint (grouped dynamic depthwise convolution + candidate
-  selector, ≈1.8× decode on Qwen3.8-class targets) is auto-detected from the
-  draft GGUF under the same `draft-dflash` type — there is no separate type to
-  select — and DFlash2 drafts also honour the per-block confidence
-  early-stop (`--spec-draft-p-min`). DFlash2 drafts must be converted with the
-  updated converter (GGUFs generated before 2026-08-27 need reconvertion). MTP
+  are greyed out in the editor and blocked at launch with a clear message.
+  The DFlash family offers four types since the
+  [llama.cpp #32016](https://github.com/ggml-org/llama.cpp/pull/32016)
+  split: `draft-dflash` is the generic driver (it runs any DFlash-backbone
+  draft with the driver of its head), while `draft-dspark` (Markov head),
+  `draft-dflash2` (candidate selector) and `draft-lilicorr` (candidate
+  scorer) must match the draft's head — on a mismatch, speculative decoding
+  is not initialized. All four honour the per-block confidence early-stop
+  (`--spec-draft-p-min`). DFlash2 drafts must be converted with the updated
+  converter (GGUFs generated before 2026-08-27 need reconversion). MTP
   uses the target's built-in head, or
   an external MTP GGUF when a drafter model is set (for targets that ship
   no built-in head). Concurrency is per preset too:
