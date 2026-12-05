@@ -177,6 +177,15 @@ def _r_load(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--load-mode", s.load_mode]
 
 
+def _r_lazy(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # "auto" = the server default (#184): emit nothing — same reason as
+    # cont_batching/kv_unified, and a build without --lazy-mode would
+    # otherwise get a drop-with-warning on EVERY launch of every preset.
+    if s.lazy_mode == "auto":
+        return None
+    return ["--lazy-mode", s.lazy_mode]
+
+
 def _r_split(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     if not s.tensor_split:
         return None
@@ -345,6 +354,7 @@ _EXTRA_ALIASES = {
     "-a": "--alias",
     "-mm": "--mmproj",
     "-fa": "--flash-attn",
+    "-lzm": "--lazy-mode",
     "-tb": "--threads-batch",
     "-b": "--batch-size",
     "-ub": "--ubatch-size",
@@ -422,6 +432,7 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("cache_type_v", _r_ctv),
     ("flash_attn", _r_fa),
     ("load_mode", _r_load),
+    ("lazy_mode", _r_lazy),
     ("tensor_split", _r_split),
     ("main_gpu", _r_main_gpu),
     ("split_mode", _r_split_mode),

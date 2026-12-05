@@ -29,8 +29,11 @@
    and the device was left WITHOUT any of the timeout bounds above.
     v4 (#105): manifest.webmanifest was served immutable for a year, so a
     PWA's cached manifest never revalidated; the backend now sends it
-    no-cache — this bump wipes caches still holding the old entry. */
-const CACHE = "llama-monitor-v4";
+    no-cache — this bump wipes caches still holding the old entry.
+     v5 (#184/#185): preset form gains the --lazy-mode field + load-mode
+     "auto", the dashboard gains the Chat UI button — wipes precaches still
+     holding the old shell. */
+const CACHE = "llama-monitor-v5";
 const SHELL = [
   "/",
   "/css/style.css",

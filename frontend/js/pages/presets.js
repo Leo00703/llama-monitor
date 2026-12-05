@@ -18,6 +18,7 @@ const Presets = {
     ["pf-ctk", "cache_type_k", "str"],
     ["pf-ctv", "cache_type_v", "str"],
     ["pf-load", "load_mode", "str"],
+    ["pf-lazy", "lazy_mode", "str"],
     ["pf-ts", "tensor_split", "intlist"],
     ["pf-mg", "main_gpu", "int"],
     ["pf-sm", "split_mode", "str"],
@@ -61,7 +62,7 @@ const Presets = {
     model: "", alias: "", mmproj: "",
     context_size: 4096, n_gpu_layers: 99, n_cpu_moe: 0,
     override_tensors: [], flash_attn: "auto", cache_type_k: "f16", cache_type_v: "f16",
-    load_mode: "mmap", tensor_split: [], main_gpu: 0, split_mode: "layer",
+    load_mode: "mmap", lazy_mode: "auto", tensor_split: [], main_gpu: 0, split_mode: "layer",
     threads: 0, threads_batch: 0, batch_size: 2048, micro_batch: 512, cache_reuse: 0,
     spec: {
       spec_type: "none", draft_model: "", draft_n_max: 3, draft_n_min: 0, draft_conf_min: 0,

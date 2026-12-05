@@ -151,7 +151,17 @@ class LaunchSettings(BaseModel):
     # Literal sets mirror the Settings page selects (#121): bad values are
     # rejected at save/API time instead of reaching llama-server's parser
     flash_attn: Literal["auto", "on", "off"] = "auto"
-    load_mode: Literal["mmap", "none", "mlock", "mmap+mlock", "dio"] = "mmap"
+    # "auto" is the current llama.cpp default (mmap unless the device does
+    # not support it) — offered since #184, but the panel default stays the
+    # historic explicit "mmap" so saved AND new presets keep their behavior
+    load_mode: Literal["auto", "mmap", "none", "mlock", "mmap+mlock", "dio"] = "mmap"
+    # --lazy-mode (#184): where the huge lookup tensors of n-gram/PLE models
+    # (Qwen3.8-Flash-Next & co — per-layer embedding tables, tens of GB)
+    # live. "auto" = the server default (lazy-load tensors > 4 GiB) and emits
+    # no flag; "on" = always read them from disk on demand (they are mmap'ed
+    # regardless of load_mode, so `-lm none -lzm on` keeps the model weights
+    # in RAM while the tables stay on SSD); "off" = keep them fully resident.
+    lazy_mode: Literal["auto", "on", "off"] = "auto"
 
     # multi-GPU
     tensor_split: list[int] = Field(default_factory=list)

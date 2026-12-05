@@ -299,9 +299,20 @@ setTimeout(function () {
                   <select id="pf-ctv"><option>f16</option><option>f32</option><option>bf16</option><option>q8_0</option><option>q8_1</option><option>q4_0</option><option>q4_1</option><option>i8</option></select>
                 </div>
                 <div class="field"><label class="field-label" for="pf-load">Load mode (--load-mode)</label>
-                  <select id="pf-load"><option>mmap</option><option>none</option><option>mlock</option><option>mmap+mlock</option><option>dio</option></select>
+                  <select id="pf-load"><option>auto</option><option>mmap</option><option>none</option><option>mlock</option><option>mmap+mlock</option><option>dio</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-lazy">N-gram / PLE tables (--lazy-mode)</label>
+                  <select id="pf-lazy"><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select>
                 </div>
               </div>
+              <p class="muted small">
+                Some models ship huge n-gram / lookup tables (PLE — e.g. Qwen3.8-Flash-Next).
+                <b>auto</b> = server default (tables over 4 GiB are read from disk on demand),
+                <b>on</b> = always keep the tables on SSD (works with any load mode — pair it
+                with load mode <b>none</b> to keep the rest of the model in RAM),
+                <b>off</b> = keep the tables fully resident in RAM.
+                Needs a llama-server build from ~Sep 2026 or newer; older builds drop the flag with a warning.
+              </p>
             </fieldset>
 
             <fieldset class="fieldset">
