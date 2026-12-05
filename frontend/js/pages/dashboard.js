@@ -112,6 +112,44 @@ const Dashboard = {
     this.renderRunningHint();
   },
 
+  /* (#185) the "Chat UI" button: opens the server's built-in llama.cpp chat
+     (Llama Chat) at its root URL in a new tab. The server always runs on
+     the panel's machine, so location.hostname is the right host to reach it
+     from THIS browser. server_port/host/no_ui arrive with every state event
+     and are cached: the synthesized applyState calls (setBusy) carry only
+     the state string, and must not blank the button. */
+  _srvUp: false,
+  _srvInfo: null,
+
+  syncServerUI(state) {
+    if (state) {
+      if (typeof state.state === "string") {
+        this._srvUp = state.state === "running" || state.state === "external";
+      }
+      if (state.server_port !== undefined) {
+        this._srvInfo = {
+          port: state.server_port || null,
+          host: state.server_host || null,
+          noUi: !!state.server_no_ui,
+        };
+      }
+    }
+    const a = document.getElementById("btn-chat-ui");
+    if (!a) return;
+    const info = this._srvInfo;
+    const show = this._srvUp && !!info && !!info.port && !info.noUi;
+    a.classList.toggle("hidden", !show);
+    if (!show) return;
+    const host = location.hostname || "127.0.0.1";
+    a.href = `http://${host}:${info.port}/`;
+    // when the server is bound to loopback but the panel is opened from
+    // another device, the link cannot work — say so instead of a dead tab
+    const loopback = /^(127\.|\[?::1\]?|localhost$)/i;
+    a.title = (info.host && loopback.test(info.host) && !loopback.test(host))
+      ? `llama-server is bound to ${info2.host} — the chat UI is only reachable from the server's own machine`
+      : "Open the built-in llama.cpp chat UI (Llama Chat) in a new tab";
+  },
+
   /* explicit "next" vs "running" distinction: when the pick differs from
      what the server is running, say so under the card (#56) */
   renderRunningHint() {

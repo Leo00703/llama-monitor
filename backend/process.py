@@ -396,12 +396,25 @@ class LlamaServerManager:
     # ------------------------------------------------------------------
 
     def snapshot(self) -> dict:
+        up = self._state in (ServerState.RUNNING, ServerState.EXTERNAL)
+        # the panel OWNS the child only while it spawned and it is alive —
+        # _launch_args outlives stop(), so host/no_ui must be gated on this
+        # or a stale --no-ui would mislabel a later adopted external server
+        own = self._proc is not None and self._proc.returncode is None
         return {
             "state": self._state.value,
-            "pid": self._proc.pid if self._proc is not None and self._proc.returncode is None else None,
+            "pid": self._proc.pid if own else None,
             "version": self._version,
             "error": self._error,
             "preset_id": self._preset_id,
+            # (#185) reach info for the dashboard's "Chat UI" link — the
+            # built-in Llama Chat is served at the server's root URL. An
+            # adopted external server reports host None / no_ui False (its
+            # args are unknown): best effort, the link may simply fail.
+            "server_port": self.current_port() if up else None,
+            "server_host": self._bound_host(self._launch_args) if up and own else None,
+            "server_no_ui": bool(up and own and any(
+                t in ("--no-ui", "--no-webui") for t in self._launch_args)),
         }
 
     def set_preset_id(self, preset_id: Optional[str]) -> None:
@@ -749,6 +762,20 @@ class LlamaServerManager:
         for i, arg in enumerate(args):
             if arg == "--host" and i + 1 < len(args):
                 return args[i + 1]
+        return None
+
+    @staticmethod
+    def _bound_host(args: list[str]) -> Optional[str]:
+        """The host a launch binds to (#185): --host/--hostname, space or
+        '=' form. None when the args don't say (custom launches may omit
+        it — the server then binds its own default)."""
+        for i, arg in enumerate(args):
+            if arg in ("--host", "--hostname") and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith("--host="):
+                return arg.split("=", 1)[1]
+            if arg.startswith("--hostname="):
+                return arg.split("=", 1)[1]
         return None
 
     @staticmethod

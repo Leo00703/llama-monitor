@@ -184,6 +184,9 @@ function applyState(state) {
   btnStart.disabled = busy || running || starting;
   btnStop.disabled = busy || serverState === "stopped" || starting;
   btnRestart.disabled = busy || starting || serverState === "stopped";
+  // (#185) after the #127 malformed-state fixup above, so state.state is
+  // always a known label here
+  Dashboard.syncServerUI(state);
 }
 
 async function refreshState() {

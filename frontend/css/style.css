@@ -200,6 +200,9 @@ body {
 .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+/* an <a> rendered as a .btn (dashboard Chat UI link, #185) */
+a.btn { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
+
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);
