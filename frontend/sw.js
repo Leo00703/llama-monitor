@@ -32,8 +32,11 @@
     no-cache — this bump wipes caches still holding the old entry.
      v5 (#184/#185): preset form gains the --lazy-mode field + load-mode
      "auto", the dashboard gains the Chat UI button — wipes precaches still
-     holding the old shell. */
-const CACHE = "llama-monitor-v7";
+     holding the old shell.
+     v6/v7 (#187/#189): port defaults + the dflash2/lilicorr spec types.
+     v8 (#198): the KV cache type selects drop the invalid q8_1/i8 options
+     (llama-server aborts on them) for the verified set. */
+const CACHE = "llama-monitor-v8";
 const SHELL = [
   "/",
   "/css/style.css",
