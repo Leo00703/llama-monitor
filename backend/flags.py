@@ -95,6 +95,17 @@ def validate_settings(
             "split-mode 'tensor' is incompatible with quantized KV cache"
         )
 
+    if (s.moe_cache_mib > 0 or s.moe_cache_cpu_share > 0) and not (
+            s.cpu_moe or s.n_cpu_moe > 0 or s.override_tensors):
+        # (#191) the expert cache holds the most-used experts of the MoE
+        # weights kept in HOST memory — with everything on the GPU there is
+        # nothing to cache and the flag just wastes the reservation
+        warnings.append(
+            "moe_cache_* is set but no MoE weights are kept in host memory "
+            "(--cpu-moe / --n-cpu-moe / --override-tensor) — the expert cache "
+            "has nothing to cache"
+        )
+
     return warnings, errors
 
 
@@ -153,6 +164,26 @@ def _r_ngl(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
 
 def _r_ncmoe(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--n-cpu-moe", str(s.n_cpu_moe)] if s.n_cpu_moe > 0 else None
+
+
+def _r_cpu_moe(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # #191: one rule per flag — build_args drops a whole rule when ANY of its
+    # flags is unknown to the installed build, so single-flag rules keep an
+    # old-build drop scoped to the one flag.
+    return ["--cpu-moe"] if s.cpu_moe else None
+
+
+def _r_n_cpu_ffn(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--n-cpu-ffn", str(s.n_cpu_ffn)] if s.n_cpu_ffn > 0 else None
+
+
+def _r_moe_cache_mib(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--moe-cache-mib", str(s.moe_cache_mib)] if s.moe_cache_mib > 0 else None
+
+
+def _r_moe_cache_cpu_share(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return (["--moe-cache-cpu-share", f"{s.moe_cache_cpu_share:.4g}"]
+            if s.moe_cache_cpu_share > 0 else None)
 
 
 def _r_override(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
@@ -415,6 +446,9 @@ _EXTRA_ALIASES = {
     "-devd": "--spec-draft-device",
     "-ctkd": "--spec-draft-type-k",
     "-ctvd": "--spec-draft-type-v",
+    # MoE / dense offload (#191)
+    "-cmoe": "--cpu-moe",
+    "-ncffn": "--n-cpu-ffn",
 }
 
 
@@ -481,6 +515,10 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("context_size", _r_ctx),
     ("n_gpu_layers", _r_ngl),
     ("n_cpu_moe", _r_ncmoe),
+    ("cpu_moe", _r_cpu_moe),
+    ("n_cpu_ffn", _r_n_cpu_ffn),
+    ("moe_cache_mib", _r_moe_cache_mib),
+    ("moe_cache_cpu_share", _r_moe_cache_cpu_share),
     ("override_tensors", _r_override),
     ("cache_type_k", _r_ctk),
     ("cache_type_v", _r_ctv),

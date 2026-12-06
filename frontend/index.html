@@ -294,6 +294,10 @@ setTimeout(function () {
                 <div class="field"><label class="field-label" for="pf-ctx">Context size (-c)</label><input type="number" id="pf-ctx" min="0" step="256"></div>
                 <div class="field"><label class="field-label" for="pf-ngl">GPU layers to offload (-ngl)</label><input type="number" id="pf-ngl" min="0" step="1"></div>
                 <div class="field"><label class="field-label" for="pf-ncmoe">MoE layers on CPU (--n-cpu-moe, 0 = off)</label><input type="number" id="pf-ncmoe" min="0" step="1"></div>
+                <div class="field"><label class="check"><input type="checkbox" id="pf-cpumoe"><span>Keep ALL MoE weights in CPU (--cpu-moe)</span></label></div>
+                <div class="field"><label class="field-label" for="pf-ncffn">Dense FFN layers on CPU (--n-cpu-ffn, 0 = off)</label><input type="number" id="pf-ncffn" min="0" step="1"></div>
+                <div class="field"><label class="field-label" for="pf-moecache">MoE expert cache, MiB (--moe-cache-mib, 0 = off)</label><input type="number" id="pf-moecache" min="0" step="128"></div>
+                <div class="field"><label class="field-label" for="pf-moeshare">MoE cache CPU share (--moe-cache-cpu-share, 0–1)</label><input type="number" id="pf-moeshare" min="0" max="1" step="0.05"></div>
                 <div class="field"><label class="field-label" for="pf-override">Override tensors (--override-tensor, comma separated, e.g. experts=CPU)</label><input type="text" id="pf-override" spellcheck="false"></div>
                 <div class="field"><label class="field-label" for="pf-fa">Flash attention (-fa)</label>
                   <select id="pf-fa"><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select>
@@ -319,6 +323,14 @@ setTimeout(function () {
                 <b>off</b> = keep the tables fully resident in RAM.
                 Needs a llama-server build from ~Sep 2026 or newer; older builds drop the flag with a warning.
               </p>
+              <div class="field-hint">
+                MoE expert cache: keeps the most-used experts of CPU-resident MoE layers in
+                device memory for small batches. Only matters when experts stay in host RAM
+                (--cpu-moe / --n-cpu-moe / --override-tensor); <b>--cpu-moe</b> keeps ALL MoE
+                weights in CPU (vs the first-N-layers field above). Upstream ships a tuning
+                helper (scripts/moe-cache-tune.py) for picking the cache size / share.
+                Needs a recent llama-server build; older ones drop the flags with a warning.
+              </div>
             </fieldset>
 
             <fieldset class="fieldset">

@@ -170,6 +170,13 @@ class LaunchSettings(BaseModel):
     context_size: int = 4096
     n_gpu_layers: int = 99
     n_cpu_moe: int = 0
+    # MoE / dense CPU offload + expert cache (#191). The cache only matters
+    # when the experts stay in host memory (--cpu-moe / --n-cpu-moe /
+    # --override-tensor) — see upstream docs/moe-cache.md (RFC #24528).
+    cpu_moe: bool = False  # --cpu-moe: keep ALL MoE weights in CPU
+    n_cpu_ffn: int = 0  # --n-cpu-ffn: dense FFN of the first N layers in CPU
+    moe_cache_mib: int = Field(0, ge=0)  # --moe-cache-mib (0 = disabled)
+    moe_cache_cpu_share: float = Field(0.0, ge=0.0, le=1.0)  # --moe-cache-cpu-share
     override_tensors: list[str] = Field(default_factory=list)
     cache_type_k: str = "f16"
     cache_type_v: str = "f16"

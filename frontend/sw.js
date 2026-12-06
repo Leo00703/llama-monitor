@@ -37,8 +37,10 @@
      v8 (#198): the KV cache type selects drop the invalid q8_1/i8 options
      (llama-server aborts on them) for the verified set.
      v9 (#190): the preset form gains the draft-model resource controls
-     (--spec-draft-ngl / -device / -type-k/v / -sampling / -n-ubatch). */
-const CACHE = "llama-monitor-v9";
+     (--spec-draft-ngl / -device / -type-k/v / -sampling / -n-ubatch).
+     v10 (#191): the preset form gains the MoE offload + expert-cache
+     fields (--cpu-moe / --n-cpu-ffn / --moe-cache-*). */
+const CACHE = "llama-monitor-v10";
 const SHELL = [
   "/",
   "/css/style.css",
