@@ -455,6 +455,29 @@ setTimeout(function () {
             </fieldset>
 
             <fieldset class="fieldset">
+              <legend>Reasoning / thinking</legend>
+              <div class="grid3">
+                <div class="field"><label class="field-label" for="pf-reasoning-mode">Reasoning (--reasoning)</label>
+                  <select id="pf-reasoning-mode"><option value="auto">auto (detect from template)</option><option value="on">on</option><option value="off">off</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-reffort">Reasoning effort (--reasoning-effort)</label>
+                  <select id="pf-reffort"><option value="">unset (no flag)</option><option>default</option><option>minimal</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-rformat">Reasoning format (--reasoning-format)</label>
+                  <select id="pf-rformat"><option value="">unset (template default)</option><option>none</option><option>deepseek</option><option>deepseek-legacy</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-rbudget">Thinking budget, tokens (--reasoning-budget, -1 = unrestricted)</label><input type="number" id="pf-rbudget" min="-1" step="1"></div>
+                <div class="field"><label class="field-label" for="pf-rbmsg">Budget-exhausted message (--reasoning-budget-message)</label><input type="text" id="pf-rbmsg" spellcheck="false"></div>
+              </div>
+              <div class="field-hint">
+                Launch-level defaults for thinking models — per-request overrides live on
+                the Generation page. Effort levels the chat template doesn't support are
+                rejected by the server (400); <b>unset</b> sends no flag. Newer
+                llama-server builds only — older ones drop them with a warning.
+              </div>
+            </fieldset>
+
+            <fieldset class="fieldset">
               <legend>Network &amp; observability</legend>
               <div class="grid3">
                 <div class="field"><label class="field-label" for="pf-host">Host (--host)</label><input type="text" id="pf-host" spellcheck="false"></div>

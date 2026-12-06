@@ -388,6 +388,35 @@ def _r_reasoning(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--reasoning-preserve"] if s.reasoning_preserve else ["--no-reasoning-preserve"]
 
 
+def _r_reasoning_mode(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # "auto" = the server default (#193): emit nothing — same reason as
+    # cont_batching/kv_unified/lazy_mode
+    if s.reasoning == "auto":
+        return None
+    return ["--reasoning", s.reasoning]
+
+
+def _r_reasoning_effort(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # one rule per flag keeps an old-build drop scoped (build_args drops a
+    # whole rule when ANY of its flags is unknown)
+    return ["--reasoning-effort", s.reasoning_effort] if s.reasoning_effort else None
+
+
+def _r_reasoning_budget(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # -1 = the server default (unrestricted) — emit nothing for it
+    return (["--reasoning-budget", str(s.reasoning_budget)]
+            if s.reasoning_budget != -1 else None)
+
+
+def _r_reasoning_budget_message(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    v = s.reasoning_budget_message.strip()
+    return ["--reasoning-budget-message", v] if v else None
+
+
+def _r_reasoning_format(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--reasoning-format", s.reasoning_format] if s.reasoning_format else None
+
+
 def _r_fit(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     # llama.cpp defaults fit_params=true, so OMITTING --fit is "on", not
     # "off" — the unchecked box must emit the explicit negative (#119).
@@ -463,6 +492,8 @@ _EXTRA_ALIASES = {
     # fit tuning (#192)
     "-fitc": "--fit-ctx",
     "-fitt": "--fit-target",
+    # reasoning controls (#193)
+    "-rea": "--reasoning",
 }
 
 
@@ -562,6 +593,11 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("api_key", _r_api_key),
     ("jinja", _r_jinja),
     ("reasoning_preserve", _r_reasoning),
+    ("reasoning_mode", _r_reasoning_mode),
+    ("reasoning_effort", _r_reasoning_effort),
+    ("reasoning_budget", _r_reasoning_budget),
+    ("reasoning_budget_message", _r_reasoning_budget_message),
+    ("reasoning_format", _r_reasoning_format),
     ("fit", _r_fit),
     ("fit_ctx", _r_fit_ctx),
     ("fit_target", _r_fit_target),

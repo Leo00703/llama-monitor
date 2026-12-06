@@ -228,6 +228,16 @@ class LaunchSettings(BaseModel):
     api_key: str = ""
     jinja: bool = True
     reasoning_preserve: bool = False
+    # reasoning / thinking controls (#193) — launch-level server defaults;
+    # "auto" / "" / -1 = unset (the server default applies, no flag emitted).
+    # Per-request overrides live in the generation dict (Generation page).
+    reasoning: Literal["auto", "on", "off"] = "auto"  # --reasoning
+    reasoning_effort: Literal["", "default", "minimal", "low", "medium",
+                              "high", "xhigh", "max"] = ""  # --reasoning-effort
+    reasoning_budget: int = Field(-1, ge=-1)  # --reasoning-budget; 0 = immediate end
+    reasoning_budget_message: str = ""  # --reasoning-budget-message
+    reasoning_format: Literal["", "none", "deepseek",
+                              "deepseek-legacy"] = ""  # --reasoning-format
     # merge_qkv / graph_reuse removed (#120): --merge-qkv / -gr exist in no
     # current llama.cpp (master + b11304 arg.cpp verified) — the toggles
     # could only ever be dropped-with-warning or crash the launch.

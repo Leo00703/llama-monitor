@@ -66,6 +66,12 @@ const Presets = {
     ["pf-apikey", "api_key", "str"],
     ["pf-jinja", "jinja", "bool"],
     ["pf-reasoning", "reasoning_preserve", "bool"],
+    /* reasoning / thinking controls (#193) */
+    ["pf-reasoning-mode", "reasoning", "str"],
+    ["pf-reffort", "reasoning_effort", "str"],
+    ["pf-rformat", "reasoning_format", "str"],
+    ["pf-rbudget", "reasoning_budget", "int"],
+    ["pf-rbmsg", "reasoning_budget_message", "str"],
     ["pf-fit", "fit", "bool"],
     ["pf-fitctx", "fit_ctx", "int0"],
     ["pf-fittarget", "fit_target", "intlist"],
@@ -92,6 +98,8 @@ const Presets = {
     slots: -1, cont_batching: "auto", kv_unified: "auto",
     host: "127.0.0.1", port: 9931, api_key: "",
     jinja: true, reasoning_preserve: false,
+    reasoning: "auto", reasoning_effort: "", reasoning_format: "",
+    reasoning_budget: -1, reasoning_budget_message: "",
     fit: false, fit_ctx: 0, fit_target: [], extra_flags: "", apply_extra_flags: true,
   },
 

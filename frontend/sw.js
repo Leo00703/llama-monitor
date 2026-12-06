@@ -41,8 +41,10 @@
      v10 (#191): the preset form gains the MoE offload + expert-cache
      fields (--cpu-moe / --n-cpu-ffn / --moe-cache-*).
      v11 (#192): the preset form gains the --fit tuning fields
-     (--fit-ctx / --fit-target). */
-const CACHE = "llama-monitor-v11";
+     (--fit-ctx / --fit-target).
+     v12 (#193): the preset form gains the Reasoning / thinking fieldset
+     (--reasoning / -effort / -budget / -budget-message / -format). */
+const CACHE = "llama-monitor-v12";
 const SHELL = [
   "/",
   "/css/style.css",
