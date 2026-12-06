@@ -468,6 +468,16 @@ setTimeout(function () {
                 <label class="check"><input type="checkbox" id="pf-fit"><span>Auto fit memory (--fit on/off)</span></label>
               </div>
               <div class="grid2">
+                <div class="field"><label class="field-label" for="pf-fitctx">Fit minimum context (--fit-ctx, 0 = default 4096)</label><input type="number" id="pf-fitctx" min="0" step="256"></div>
+                <div class="field"><label class="field-label" for="pf-fittarget">Fit target margin, MiB per device (--fit-target, empty = 1024)</label><input type="text" id="pf-fittarget" placeholder="e.g. 1024 · or 2048,1024" spellcheck="false"></div>
+              </div>
+              <div class="field-hint">
+                Only used when "Auto fit memory" is on: the smallest context --fit may
+                choose, and the device-memory margin it leaves free. A single margin value
+                is broadcast across all devices. Newer llama-server builds only — older
+                ones drop the flags with a warning.
+              </div>
+              <div class="grid2">
                 <div class="field"><label class="field-label" for="pf-extra">Extra flags (free form)</label><input type="text" id="pf-extra" spellcheck="false"></div>
               </div>
               <label class="check"><input type="checkbox" id="pf-apply-extra"><span>Apply extra flags on launch (uncheck to keep them saved but not pass them to llama-server)</span></label>

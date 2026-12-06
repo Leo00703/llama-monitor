@@ -39,8 +39,10 @@
      v9 (#190): the preset form gains the draft-model resource controls
      (--spec-draft-ngl / -device / -type-k/v / -sampling / -n-ubatch).
      v10 (#191): the preset form gains the MoE offload + expert-cache
-     fields (--cpu-moe / --n-cpu-ffn / --moe-cache-*). */
-const CACHE = "llama-monitor-v10";
+     fields (--cpu-moe / --n-cpu-ffn / --moe-cache-*).
+     v11 (#192): the preset form gains the --fit tuning fields
+     (--fit-ctx / --fit-target). */
+const CACHE = "llama-monitor-v11";
 const SHELL = [
   "/",
   "/css/style.css",

@@ -232,6 +232,10 @@ class LaunchSettings(BaseModel):
     # current llama.cpp (master + b11304 arg.cpp verified) — the toggles
     # could only ever be dropped-with-warning or crash the launch.
     fit: bool = False
+    # --fit tuning (#192) — only meaningful with --fit on; 0 / empty = unset
+    # (server defaults: fit-ctx 4096, fit-target 1024 per device)
+    fit_ctx: int = Field(0, ge=0)
+    fit_target: list[int] = Field(default_factory=list)
     extra_flags: str = ""
     # master switch for the extra_flags box: false keeps the saved text but
     # emits nothing (flags._r_extra) — toggling is non-destructive

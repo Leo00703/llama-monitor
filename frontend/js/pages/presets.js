@@ -67,6 +67,8 @@ const Presets = {
     ["pf-jinja", "jinja", "bool"],
     ["pf-reasoning", "reasoning_preserve", "bool"],
     ["pf-fit", "fit", "bool"],
+    ["pf-fitctx", "fit_ctx", "int0"],
+    ["pf-fittarget", "fit_target", "intlist"],
     ["pf-extra", "extra_flags", "str"],
     ["pf-apply-extra", "apply_extra_flags", "bool"],
   ],
@@ -90,7 +92,7 @@ const Presets = {
     slots: -1, cont_batching: "auto", kv_unified: "auto",
     host: "127.0.0.1", port: 9931, api_key: "",
     jinja: true, reasoning_preserve: false,
-    fit: false, extra_flags: "", apply_extra_flags: true,
+    fit: false, fit_ctx: 0, fit_target: [], extra_flags: "", apply_extra_flags: true,
   },
 
   init() {

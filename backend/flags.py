@@ -396,6 +396,17 @@ def _r_fit(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--fit", "on" if s.fit else "off"]
 
 
+def _r_fit_ctx(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # #192: one rule per flag keeps an old-build drop scoped to the flag
+    return ["--fit-ctx", str(s.fit_ctx)] if s.fit_ctx > 0 else None
+
+
+def _r_fit_target(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    if not s.fit_target:
+        return None
+    return ["--fit-target", ",".join(str(n) for n in s.fit_target)]
+
+
 def _r_metrics(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     # always enabled: the dashboard depends on /metrics and /slots
     return ["--metrics", "--slots"]
@@ -449,6 +460,9 @@ _EXTRA_ALIASES = {
     # MoE / dense offload (#191)
     "-cmoe": "--cpu-moe",
     "-ncffn": "--n-cpu-ffn",
+    # fit tuning (#192)
+    "-fitc": "--fit-ctx",
+    "-fitt": "--fit-target",
 }
 
 
@@ -549,6 +563,8 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("jinja", _r_jinja),
     ("reasoning_preserve", _r_reasoning),
     ("fit", _r_fit),
+    ("fit_ctx", _r_fit_ctx),
+    ("fit_target", _r_fit_target),
     ("observability", _r_metrics),
     ("extra_flags", _r_extra),
 ]
