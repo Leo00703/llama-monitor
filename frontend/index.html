@@ -384,6 +384,32 @@ setTimeout(function () {
                 <div class="field hidden" id="pf-dnminwrap"><label class="field-label" for="pf-dnmin">Min draft tokens (--spec-draft-n-min)</label><input type="number" id="pf-dnmin" min="0" step="1"></div>
                 <div class="field hidden" id="pf-dconfwrap"><label class="field-label" for="pf-dconf">Min draft confidence (--spec-draft-p-min, 0 = off)</label><input type="number" id="pf-dconf" min="0" max="1" step="0.01"></div>
               </div>
+              <div class="grid3 hidden" id="pf-draftres-wrap">
+                <div class="field"><label class="field-label" for="pf-dngl">Draft GPU layers (--spec-draft-ngl)</label>
+                  <input type="text" id="pf-dngl" placeholder="empty = auto · e.g. 24 / auto / all" spellcheck="false">
+                </div>
+                <div class="field"><label class="field-label" for="pf-ddev">Draft device (--spec-draft-device)</label>
+                  <input type="text" id="pf-ddev" placeholder="empty = follow --device" spellcheck="false">
+                </div>
+                <div class="field"><label class="field-label" for="pf-dsamp">Draft sampling (--spec-draft-sampling)</label>
+                  <select id="pf-dsamp"><option value="">default (greedy)</option><option value="greedy">greedy</option><option value="probabilistic">probabilistic</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-dctk">Draft KV type K (--spec-draft-type-k)</label>
+                  <select id="pf-dctk"><option value="">default (f16)</option><option>f32</option><option>f16</option><option>bf16</option><option>f8_e4m3</option><option>q8_0</option><option>q4_0</option><option>q4_1</option><option>iq4_nl</option><option>q5_0</option><option>q5_1</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-dctv">Draft KV type V (--spec-draft-type-v)</label>
+                  <select id="pf-dctv"><option value="">default (f16)</option><option>f32</option><option>f16</option><option>bf16</option><option>f8_e4m3</option><option>q8_0</option><option>q4_0</option><option>q4_1</option><option>iq4_nl</option><option>q5_0</option><option>q5_1</option></select>
+                </div>
+                <div class="field"><label class="field-label" for="pf-dnub">Draft ubatch (--spec-draft-n-ubatch, 0 = same as -ub)</label>
+                  <input type="number" id="pf-dnub" min="0" step="1">
+                </div>
+              </div>
+              <p class="muted small hidden" id="pf-draftres-hint">
+                Draft-model resource limits — the draft's VRAM footprint. Only used with a
+                draft-model type selected above; empty / 0 keeps the server default
+                (draft layers: auto, KV type: f16, sampling: greedy). Newer llama-server
+                builds only — older ones drop the unknown flags with a warning.
+              </p>
               <div class="field ngram-combo" id="pf-ng-combo">
                 <label class="field-label">ngram fallbacks (--spec-type, combined — tried first, draft model is the fallback)</label>
                 <div class="checkrow ngram-checks" id="spec-ngram-checks">

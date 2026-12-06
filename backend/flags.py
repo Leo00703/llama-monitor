@@ -266,6 +266,51 @@ def _r_spec(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return out
 
 
+def _r_draft_ngl(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # #190: draft-model resource controls — emitted only when a draft-model
+    # type is enabled. One rule per flag on purpose: build_args drops a whole
+    # rule when ANY of its flags is unknown to the installed build, so six
+    # single-flag rules keep an old-build drop scoped to the one flag.
+    v = s.spec.draft_ngl.strip()
+    if not s.spec.has_draft or not v:
+        return None
+    return ["--spec-draft-ngl", v]
+
+
+def _r_draft_device(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    v = s.spec.draft_device.strip()
+    if not s.spec.has_draft or not v:
+        return None
+    return ["--spec-draft-device", v]
+
+
+def _r_draft_ctk(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    v = s.spec.draft_cache_type_k.strip()
+    if not s.spec.has_draft or not v:
+        return None
+    return ["--spec-draft-type-k", v]
+
+
+def _r_draft_ctv(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    v = s.spec.draft_cache_type_v.strip()
+    if not s.spec.has_draft or not v:
+        return None
+    return ["--spec-draft-type-v", v]
+
+
+def _r_draft_sampling(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    v = s.spec.draft_sampling
+    if not s.spec.has_draft or not v:
+        return None
+    return ["--spec-draft-sampling", v]
+
+
+def _r_draft_n_ubatch(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    if not s.spec.has_draft or s.spec.draft_n_ubatch <= 0:
+        return None
+    return ["--spec-draft-n-ubatch", str(s.spec.draft_n_ubatch)]
+
+
 def _r_slots(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     # -1 = auto (llama-server sizes the slot count by free memory); any
     # other invalid value falls back to auto instead of breaking the launch.
@@ -361,6 +406,15 @@ _EXTRA_ALIASES = {
     "-np": "--parallel",
     "-ctk": "--cache-type-k",
     "-ctv": "--cache-type-v",
+    # draft-model controls (#190) — the unambiguous short forms of the flags
+    # the new spec_draft_* rules emit, so `-ngld 8` in extra_flags collides
+    # with the preset field like the long form does
+    "-ngld": "--spec-draft-ngl",
+    "--gpu-layers-draft": "--spec-draft-ngl",
+    "--n-gpu-layers-draft": "--spec-draft-ngl",
+    "-devd": "--spec-draft-device",
+    "-ctkd": "--spec-draft-type-k",
+    "-ctvd": "--spec-draft-type-v",
 }
 
 
@@ -442,6 +496,12 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("micro_batch", _r_ubatch),
     ("cache_reuse", _r_cache_reuse),
     ("spec", _r_spec),
+    ("spec_draft_ngl", _r_draft_ngl),
+    ("spec_draft_device", _r_draft_device),
+    ("spec_draft_cache_type_k", _r_draft_ctk),
+    ("spec_draft_cache_type_v", _r_draft_ctv),
+    ("spec_draft_sampling", _r_draft_sampling),
+    ("spec_draft_n_ubatch", _r_draft_n_ubatch),
     ("slots", _r_slots),
     ("cont_batching", _r_cont_batching),
     ("kv_unified", _r_kv_unified),

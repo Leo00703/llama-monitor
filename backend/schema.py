@@ -84,6 +84,26 @@ class SpecSettings(BaseModel):
     # (draft-dflash / draft-dspark / draft-dflash2 / draft-lilicorr — each
     # honours the generic early-stop with its own head's probability).
     draft_conf_min: float = 0.0
+    # Draft-model resource controls (#190) — only emitted when a draft-model
+    # type is enabled; "" / 0 = unset (the server default applies). These are
+    # the knobs that control the draft's VRAM footprint.
+    draft_ngl: str = ""  # int | "auto" | "all"  (--spec-draft-ngl)
+    draft_device: str = ""  # comma-separated device list (--spec-draft-device)
+    # KV cache types for the draft context; "" = server default (f16)
+    draft_cache_type_k: str = ""  # (--spec-draft-type-k)
+    draft_cache_type_v: str = ""  # (--spec-draft-type-v)
+    draft_sampling: Literal["", "greedy", "probabilistic"] = ""  # (--spec-draft-sampling)
+    draft_n_ubatch: int = Field(0, ge=0)  # 0 = same as -ub (--spec-draft-n-ubatch)
+
+    @field_validator("draft_ngl")
+    @classmethod
+    def _draft_ngl_ok(cls, v: str) -> str:
+        v = (v or "").strip()
+        if v and v not in ("auto", "all") and not v.isdigit():
+            raise ValueError(
+                "spec.draft_ngl must be an integer, 'auto' or 'all' (empty = unset)"
+            )
+        return v
     ngram_simple: NgramLookupSettings = Field(default_factory=NgramLookupSettings)
     ngram_map_k: NgramLookupSettings = Field(default_factory=NgramLookupSettings)
     ngram_map_k4v: NgramLookupSettings = Field(default_factory=NgramLookupSettings)

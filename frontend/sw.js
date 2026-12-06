@@ -35,8 +35,10 @@
      holding the old shell.
      v6/v7 (#187/#189): port defaults + the dflash2/lilicorr spec types.
      v8 (#198): the KV cache type selects drop the invalid q8_1/i8 options
-     (llama-server aborts on them) for the verified set. */
-const CACHE = "llama-monitor-v8";
+     (llama-server aborts on them) for the verified set.
+     v9 (#190): the preset form gains the draft-model resource controls
+     (--spec-draft-ngl / -device / -type-k/v / -sampling / -n-ubatch). */
+const CACHE = "llama-monitor-v9";
 const SHELL = [
   "/",
   "/css/style.css",

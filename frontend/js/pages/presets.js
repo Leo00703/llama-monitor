@@ -33,6 +33,14 @@ const Presets = {
     ["pf-dnmax", "spec.draft_n_max", "int0"],
     ["pf-dnmin", "spec.draft_n_min", "int0"],
     ["pf-dconf", "spec.draft_conf_min", "float0"],
+    /* draft-model resource controls (#190) — shown only for draft-model
+       types (the pf-draftres-wrap toggle in syncSpecFields) */
+    ["pf-dngl", "spec.draft_ngl", "str"],
+    ["pf-ddev", "spec.draft_device", "str"],
+    ["pf-dctk", "spec.draft_cache_type_k", "str"],
+    ["pf-dctv", "spec.draft_cache_type_v", "str"],
+    ["pf-dsamp", "spec.draft_sampling", "str"],
+    ["pf-dnub", "spec.draft_n_ubatch", "int0"],
     ["pf-ng-simple-n", "spec.ngram_simple.size_n", "int"],
     ["pf-ng-simple-m", "spec.ngram_simple.size_m", "int"],
     ["pf-ng-simple-hits", "spec.ngram_simple.min_hits", "int"],
@@ -66,6 +74,8 @@ const Presets = {
     threads: 0, threads_batch: 0, batch_size: 2048, micro_batch: 512, cache_reuse: 0,
     spec: {
       spec_type: "none", draft_model: "", draft_n_max: 3, draft_n_min: 0, draft_conf_min: 0,
+      draft_ngl: "", draft_device: "", draft_cache_type_k: "", draft_cache_type_v: "",
+      draft_sampling: "", draft_n_ubatch: 0,
       ngram_simple: { size_n: 12, size_m: 48, min_hits: 1 },
       ngram_map_k: { size_n: 12, size_m: 48, min_hits: 1 },
       ngram_map_k4v: { size_n: 12, size_m: 48, min_hits: 1 },
@@ -175,6 +185,10 @@ const Presets = {
       "hidden", !["draft-dflash", "draft-dspark", "draft-dflash2",
                   "draft-lilicorr"].includes(primary)
     );
+    // draft-model resource controls (#190): only meaningful with a draft
+    // model type selected — one wrapper + hint for the whole group
+    document.getElementById("pf-draftres-wrap").classList.toggle("hidden", !hasDraft);
+    document.getElementById("pf-draftres-hint").classList.toggle("hidden", !hasDraft);
     const show = (id, t) => document.getElementById(id).classList.toggle("hidden", !ngrams.has(t));
     show("pf-ng-simple-params", "ngram-simple");
     show("pf-ng-mapk-params", "ngram-map-k");
