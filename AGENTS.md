@@ -41,7 +41,9 @@ The panel was built in incremental phases (see `Implementation Plan.md`):
   - `models.py` recursive `.gguf` browser + mmproj detection
   - `browse.py` single-level folder listing (`/api/browse`) + path-field
     validation (`/api/validate-paths`) for the Settings path pickers (#84)
-  - `proxy.py` `/v1/chat/completions` & `/completion` proxy with settings injection
+  - `proxy.py` `/proxy/*` forwarding with per-endpoint generation injection —
+    OpenAI-style paths + `/v1/responses` (blanket setdefault) and Anthropic
+    `/v1/messages` (converter-whitelist mapping, see Gotchas)
   - `analytics.py` print_timing parser + SQLite request/energy history
   - `update.py` git self-update (fetch/ff-only pull of origin, version info)
   - `backend_update.py` llama.cpp build updater (release check, release-asset
@@ -300,6 +302,20 @@ without rebuilding.
 - **Analytics `mktime` calls pass `tm_isdst=-1` (#102)**: `time.mktime` with `tm_isdst=0` interprets the components as STANDARD time, so every "local midnight" boundary (range_start "day", `_bucket_bounds`/`_bucket_next`, week/month edges) landed at 01:00 through the whole DST period — "today" lost its first hour and day/month charts shifted by an hour. `-1` lets mktime decide from the date itself (and resolves DST-transition days correctly). Windows note kept: far-past (pre-epoch) starts are clamped in `_bucket_sequence` because Windows mktime overflows there.
 
 - **Downloaded-file ownership in storage = the filename prefix (#101)**: every build/companion zip the panel downloads is named `llama-monitor-<asset>` (`PANEL_DL_PREFIX` + `panel_download_path()` — its partial is that name + `.part`), and `cleanup_partials()` deletes **only** panel-prefixed `.part`/`.zip`/`.tar.gz` files. The old sweep (any `*.part` + the release-name regex) ate browser download partials and hand-downloaded release zips whenever `llama_backend.storage_dir` overlapped a user download folder — storage defaults next to the exe, so that is a real folder the user cares about. Never widen the cleanup back to name-shape matching. Pre-#101 bare leftovers from interrupted panel downloads may linger in storage by design (deleting them is the data-loss bug); never re-add a legacy sweep without prefix-scoping it.
+
+- **Proxy injection is per-endpoint, gated by ONE set (#194)**: `proxy.INJECT_PATHS`
+  is the single source for BOTH the injection paths in `_injected` AND the
+  analytics `is_generation` / #117 non-object-400 gates in main.py (it imports
+  the constant) — extending one without the other desyncs analytics. The
+  OpenAI-style paths (`completion(s)`, `v1/completions`, `chat/completions`,
+  `v1/responses`) take the blanket setdefault + /props known-gate injection
+  (the Responses converter copies the whole body, so the keys pass through).
+  Anthropic `/v1/messages` is different: the server-side converter rebuilds
+  the body field-by-field, so injection maps `stop`→`stop_sequences`, passes
+  `temperature/top_p/top_k/max_tokens` direct, and merges the remaining known
+  keys under `extra_params` (user's own `extra_params` keys win; the
+  `n_predict` #130 shadow is excluded — it would race `max_tokens`).
+  Token-counting endpoints are deliberately NOT in the set.
 
 - **Streaming proxy mirrors the upstream status (#100)**: `ServerProxy.stream()` is a coroutine returning `(status, headers, body_iter)` — the upstream request is SENT before the route builds its response; a bare async-generator used to lock `llama_proxy` into a fixed 200 `text/event-stream` (upstream 4xx/5xx arrived as a "successful" SSE stream, `_record_failure` never ran, and a mid-stream `ProxyOffline` escaped after headers were sent). The route forwards non-2xx as a plain `Response` (body drained from the iterator, counted in analytics — same path/record rule as non-streaming: `is_generation` only) and only wraps 2xx in `StreamingResponse` (upstream headers pass through; explicit `content-type` wins over the `media_type` param). `body_iter`'s `finally` closes resp+client on exhaustion AND on client disconnect (Starlette `aclose()`s the generator) — keep that pairing, the `httpx.AsyncClient` is created per-stream.
 

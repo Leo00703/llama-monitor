@@ -37,8 +37,10 @@ bar-style usage cards and a live generation with draft acceptance).*
   and context usage, taken from the server's own log lines
 - **Analytics** — per-request tokens / speed / energy history in SQLite:
   charts, model breakdown, CSV export
-- **OpenAI-compatible proxy** — point your clients at `/proxy/v1/...`; the
-  panel injects your per-preset generation parameters into every request
+- **OpenAI-compatible proxy** — point your clients at `/proxy/v1/...` (OpenAI
+  chat/completions **and** the Responses API, plus the Anthropic-compatible
+  `/proxy/v1/messages`); the panel injects your per-preset generation
+  parameters into every request
 - **Model browser** — recursive `.gguf` scan of your models folder with
   automatic mmproj (vision) detection
 - **Built-in updaters** — the panel self-updates in one click, and llama.cpp
@@ -147,7 +149,13 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   a preset field as well: `--lazy-mode` keeps those tables on SSD and reads
   them on demand (auto / on / off — pair **on** with load mode **none** to
   keep the model weights in RAM while the tables stay on disk), and the
-  load-mode select offers `auto`, the current llama.cpp default.
+  load-mode select offers `auto`, the current llama.cpp default. Also
+   available as preset fields: MoE offload + expert cache (`--cpu-moe`,
+   `--n-cpu-ffn`, `--moe-cache-*`), auto-fit tuning (`--fit-ctx` /
+   `--fit-target`), reasoning / thinking defaults (`--reasoning`,
+   `--reasoning-effort`, `--reasoning-budget`, `--reasoning-format`), and
+   LoRA adapters (`--lora`, `--lora-init-without-apply`, paths resolved
+   against the models root and validated at launch).
 - **Resource monitoring** — CPU (per-core), RAM, and one card per detected GPU
   (utilization, VRAM, temperature, power draw) via `nvidia-smi`; with no
   NVIDIA GPU in sight (Apple Silicon, AMD, CPU-only) the GPU cards are
@@ -162,8 +170,12 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   sparkline graphs (default) or big traffic-light bars — switchable live
   from **Settings** ("Dashboard usage display").
 - **Generation parameters** — sampling / penalties / control fields that are
-  *not* launch flags: they are injected into every proxied
-  `/v1/chat/completions` and `/completion` request, so they can be changed at
+  *not* launch flags: they are injected into every proxied generation request
+  — `/v1/chat/completions`, `/completion` and their aliases, the OpenAI
+  Responses API (`/v1/responses`), and the Anthropic Messages API
+  (`/v1/messages`, where the panel maps the field names the server's converter
+  accepts and passes the rest through its `extra_params` channel) — so they
+  can be changed at
   any time without restarting the server. Saved defaults are **per preset**:
   the Generation page edits the currently active preset's values (each preset
   keeps its own), and saving a preset from the Presets page never touches them.
@@ -394,7 +406,8 @@ backend/
   models.py      recursive .gguf browser + mmproj detection
   browse.py      single-level folder listing + path-field validation for the
                  Settings path pickers
-  proxy.py       /v1/chat/completions & /completion proxy with settings injection
+  proxy.py       proxy to llama-server with per-endpoint settings injection
+                  (chat/completions + aliases, /v1/responses, Anthropic /v1/messages)
   analytics.py   print_timing parser + SQLite request/energy history
   update.py      git self-update (fetch/ff-only pull of origin, version info)
   backend_update.py  llama.cpp build updater (release check, download, verify,
