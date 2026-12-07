@@ -25,8 +25,30 @@ PROPS_TTL = 60.0
 # to a server that is loading a model / hung waited out the 5 s timeout.
 PROPS_RETRY = 5.0
 
-# paths where generation defaults are injected
-INJECT_PATHS = {"completion", "v1/chat/completions"}
+# paths where generation defaults are injected. This set is ALSO the
+# analytics `is_generation` gate (main.py) — keep it the single source.
+# (#194) extended to the other generation endpoints: the OpenAI-style
+# completions/chat aliases and the Responses API (whose server-side
+# converter copies the whole request body, so these keys pass through
+# as-is). Token-counting endpoints (/v1/messages/count_tokens,
+# /v1/responses/input_tokens) are NOT generations — passthrough only.
+INJECT_PATHS = {
+    "completion", "completions", "v1/completions",
+    "chat/completions", "v1/chat/completions",
+    "v1/responses", "v1/messages",
+}
+
+# Anthropic /v1/messages (#194): the server-side converter
+# (server_chat_convert_anthropic_to_oai) builds the chat body field by
+# field — anything else in the body is dropped, never rejected. Only
+# these keys survive as-is; `stop` is renamed to `stop_sequences`; the
+# remaining known saved keys ride along under the converter's
+# `extra_params` pass-through (user-supplied extra_params keys win).
+ANTHROPIC_DIRECT = {"temperature", "top_p", "top_k", "max_tokens"}
+ANTHROPIC_RENAMES = {"stop": "stop_sequences"}
+# n_predict is the /completion shadow of max_tokens (dual-write, #130);
+# injecting it into a converted body races the real max_tokens.
+_INJECT_SHADOWS = {"n_predict"}
 
 # request fields a server accepts even though /props may not list them
 EXTRA_FIELDS = {
@@ -143,10 +165,30 @@ class ServerProxy:
             return out
         params = await self.server_params()
         known = (set(params) | EXTRA_FIELDS) if params else None
+
+        def allowed(key: str) -> bool:
+            return known is None or key in known
+
+        if path == "v1/messages":
+            for src, dst in ANTHROPIC_RENAMES.items():
+                if src in saved and src not in out and dst not in out and allowed(src):
+                    out[dst] = saved[src]
+            for key in ANTHROPIC_DIRECT:
+                if key in saved and key not in out and allowed(key):
+                    out[key] = saved[key]
+            rest = {k: v for k, v in saved.items()
+                    if k not in out and k not in ANTHROPIC_DIRECT
+                    and k not in ANTHROPIC_RENAMES and k not in _INJECT_SHADOWS
+                    and allowed(k)}
+            if rest:
+                user_extra = out.get("extra_params")
+                out["extra_params"] = {**rest,
+                                       **(user_extra if isinstance(user_extra, dict) else {})}
+            return out
         for key, value in saved.items():
             if key in out:
                 continue  # explicit request field wins
-            if known is not None and key not in known:
+            if not allowed(key):
                 continue  # this server build does not know the field
             out[key] = value
         return out
