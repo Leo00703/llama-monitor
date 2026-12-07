@@ -65,6 +65,16 @@ def validate_settings(
     _check_model_file("model", s.model)
     if s.mmproj.strip():
         _check_model_file("mmproj", s.mmproj)  # (#121) same UX as the model check
+    for adapter in s.lora:
+        if adapter.strip():
+            _check_model_file("LoRA adapter", adapter)  # (#197)
+    if s.lora_init_without_apply and not any(a.strip() for a in s.lora):
+        # (#197) the flag only decides WHEN adapters apply — with none
+        # configured there is nothing to load and nothing to apply later
+        warnings.append(
+            "lora_init_without_apply is set but no LoRA adapters are configured "
+            "(lora) — the flag has nothing to do"
+        )
     if s.spec.has_draft:
         _check_model_file("drafter model", s.spec.draft_model)
     if s.spec.draft_model.strip() and not s.spec.has_draft:
@@ -152,6 +162,20 @@ def _r_mmproj(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     if not s.mmproj.strip():
         return None
     return ["-mm", c.resolve(s.mmproj)]
+
+
+def _r_lora(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # #197: --lora takes a comma-separated adapter list; each path resolves
+    # against models_root like model/mmproj
+    adapters = [a.strip() for a in s.lora if a.strip()]
+    if not adapters:
+        return None
+    return ["--lora", ",".join(c.resolve(a) for a in adapters)]
+
+
+def _r_lora_init_without_apply(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # one rule per flag keeps an old-build drop scoped
+    return ["--lora-init-without-apply"] if s.lora_init_without_apply else None
 
 
 def _r_ctx(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
@@ -557,6 +581,8 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("model", _r_model),
     ("alias", _r_alias),
     ("mmproj", _r_mmproj),
+    ("lora", _r_lora),
+    ("lora_init_without_apply", _r_lora_init_without_apply),
     ("context_size", _r_ctx),
     ("n_gpu_layers", _r_ngl),
     ("n_cpu_moe", _r_ncmoe),

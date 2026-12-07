@@ -167,6 +167,12 @@ class LaunchSettings(BaseModel):
     model: str = ""
     alias: str = ""
     mmproj: str = ""
+    # LoRA adapters (#197) — resolved against models_root like model/mmproj.
+    # Per-adapter scaling (--lora-scaled FNAME:SCALE) is deliberately not a
+    # field: the colon is ambiguous with Windows drive letters — use
+    # extra_flags for scaling.
+    lora: list[str] = Field(default_factory=list)
+    lora_init_without_apply: bool = False  # --lora-init-without-apply
     context_size: int = 4096
     n_gpu_layers: int = 99
     n_cpu_moe: int = 0

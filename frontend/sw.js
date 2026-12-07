@@ -43,8 +43,10 @@
      v11 (#192): the preset form gains the --fit tuning fields
      (--fit-ctx / --fit-target).
      v12 (#193): the preset form gains the Reasoning / thinking fieldset
-     (--reasoning / -effort / -budget / -budget-message / -format). */
-const CACHE = "llama-monitor-v12";
+     (--reasoning / -effort / -budget / -budget-message / -format).
+     v13 (#197): the preset form gains the LoRA adapter fields
+     (--lora / --lora-init-without-apply). */
+const CACHE = "llama-monitor-v13";
 const SHELL = [
   "/",
   "/css/style.css",

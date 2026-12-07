@@ -291,6 +291,8 @@ setTimeout(function () {
                 <div class="field"><label class="field-label" for="pf-model">Model path (relative to models root)</label><input type="text" id="pf-model" list="models-datalist" spellcheck="false"></div>
                 <div class="field"><label class="field-label" for="pf-alias">Alias</label><input type="text" id="pf-alias"></div>
                 <div class="field"><label class="field-label" for="pf-mmproj">mmproj / vision projector (optional)</label><input type="text" id="pf-mmproj" list="mmproj-datalist" spellcheck="false"></div>
+                <div class="field"><label class="field-label" for="pf-lora">LoRA adapters (--lora, comma separated, relative to models root)</label><input type="text" id="pf-lora" placeholder="e.g. loras/style.gguf" spellcheck="false"></div>
+                <div class="field"><label class="check"><input type="checkbox" id="pf-loriano"><span>Load LoRA without applying (--lora-init-without-apply)</span></label></div>
                 <div class="field"><label class="field-label" for="pf-ctx">Context size (-c)</label><input type="number" id="pf-ctx" min="0" step="256"></div>
                 <div class="field"><label class="field-label" for="pf-ngl">GPU layers to offload (-ngl)</label><input type="number" id="pf-ngl" min="0" step="1"></div>
                 <div class="field"><label class="field-label" for="pf-ncmoe">MoE layers on CPU (--n-cpu-moe, 0 = off)</label><input type="number" id="pf-ncmoe" min="0" step="1"></div>
@@ -330,6 +332,12 @@ setTimeout(function () {
                 weights in CPU (vs the first-N-layers field above). Upstream ships a tuning
                 helper (scripts/moe-cache-tune.py) for picking the cache size / share.
                 Needs a recent llama-server build; older ones drop the flags with a warning.
+              </div>
+              <div class="field-hint">
+                LoRA: adapters are loaded at launch and can be hot-swapped later via the
+                server's /lora-adapters API. "Load without applying" boots with the adapters
+                present but unapplied (enable one later via that API). Per-adapter scaling
+                (--lora-scaled file:scale) is not a field — use Extra flags for it.
               </div>
             </fieldset>
 

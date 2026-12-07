@@ -10,6 +10,8 @@ const Presets = {
     ["pf-model", "model", "str"],
     ["pf-alias", "alias", "str"],
     ["pf-mmproj", "mmproj", "str"],
+    ["pf-lora", "lora", "strlist"],
+    ["pf-loriano", "lora_init_without_apply", "bool"],
     ["pf-ctx", "context_size", "int"],
     ["pf-ngl", "n_gpu_layers", "int"],
     ["pf-ncmoe", "n_cpu_moe", "int0"],
@@ -80,7 +82,7 @@ const Presets = {
   ],
 
   DEFAULTS: {
-    model: "", alias: "", mmproj: "",
+    model: "", alias: "", mmproj: "", lora: [], lora_init_without_apply: false,
     context_size: 4096, n_gpu_layers: 99, n_cpu_moe: 0,
     cpu_moe: false, n_cpu_ffn: 0, moe_cache_mib: 0, moe_cache_cpu_share: 0,
     override_tensors: [], flash_attn: "auto", cache_type_k: "f16", cache_type_v: "f16",
