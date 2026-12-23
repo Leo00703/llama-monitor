@@ -210,10 +210,27 @@ To stay focused on the current work:
 
 ## Verification
 
-- **UI changes**: headless Chrome at **true viewport widths via CDP
+- **UI changes**: headless Chrome at **true viewport sizes via CDP
   `Emulation.setDeviceMetricsOverride`** (Chrome clamps window width to
-  ~500px — see Gotchas). Audit at 390 / 720 / 900 / 1024 / 1440px:
-  `document.documentElement.scrollWidth <= width` on every page.
+  ~500px — see Gotchas). **Before committing any frontend change** (owner
+  rule, 2026-12-23), audit EVERY viewport class below on EVERY page, portrait
+  AND landscape where applicable: `document.documentElement.scrollWidth <=
+  width` and nothing clipped or overlapping:
+  - **Desktop** (32:9, 21:9, 16:9, 16:10, 3:2, 4:3): 3840×1080 · 2560×1080 /
+    3440×1440 · 1366×768 / 1920×1080 / 2560×1440 / 5120×2880 (Studio
+    Display) · 1280×800 / 1440×900 / 1728×1080 (MB Air 13) / 1920×1200 /
+    3024×1964 (MBP 14) · 1800×1200 / 2880×1920 (Surface) / 3456×2234 (MBP 16)
+    · 1024×768 / 1280×960 / 1600×1200.
+  - **Tablet** (4:3, 16:10, 3:2, 7:5, 16:9): iPad 1024×768 · iPad Pro/Air 11
+    1194×834 / 1180×820 · iPad Pro 12.9/13 1366×1024 / 2732×2048 · Android
+    2560×1600 · 7:5 1120×800 / 1680×1200 · 16:9 1920×1080 — plus portrait
+    (w/h swapped) for each.
+  - **Mobile** (19.5:9, 20:9, 21:9, 16:9): iPhone SE 375×667 · iPhone 12/13
+    390×844 · 14/15 393×852 · 16/16 Pro 402×874 · XR/11 414×896 · Pro Max
+    430×932 / 440×956 · Android 360×720 / 360×780 / 360×800 / 412×915 (Pixel)
+    · 21:9 360×840 (Xperia 1 class) — portrait AND landscape.
+  Every real device class (Mac, iPad, iPhone, Android phone) must render
+  correctly — the gate runs before every commit, not just redesigns.
 - **Hard rule: never horizontal scroll on mobile**; topbar stays static (only
   `main` scrolls, with safe-area bottom padding).
 - **Live E2E**: start the panel on :8000 and exercise the API
