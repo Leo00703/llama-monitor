@@ -152,7 +152,10 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   load-mode select offers `auto`, the current llama.cpp default. Also
    available as preset fields: MoE offload + expert cache (`--cpu-moe`,
    `--n-cpu-ffn`, `--moe-cache-*`), auto-fit tuning (`--fit-ctx` /
-   `--fit-target`), reasoning / thinking defaults (`--reasoning`,
+   `--fit-target`), the prompt cache (`--cache-ram`, `--cache-idle-slots`,
+   `--cache-disk*`), unified-KV preemption (`--kv-unified-preempt`) and the
+   chat-behavior toggles (`--prompt-hints`, `--chat-input-special`),
+   reasoning / thinking defaults (`--reasoning`,
    `--reasoning-effort`, `--reasoning-budget`, `--reasoning-format`), and
    LoRA adapters (`--lora`, `--lora-init-without-apply`, paths resolved
    against the models root and validated at launch).
