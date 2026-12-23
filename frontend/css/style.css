@@ -1,4 +1,5 @@
-/* llama-monitor — official llama.cpp dark theme (llama.app / llama-server UI) */
+/* llama-monitor — llama.app design language (tokens verbatim from the site's
+   CSS bundle, verified 2026-12-24; issue #20) */
 
 /* Geist Mono — the official llama.cpp monospace (latin subset, variable 400–600) */
 @font-face {
@@ -12,25 +13,38 @@
 :root {
   /* native form popups (select lists, date pickers) render in dark mode */
   color-scheme: dark;
-  /* solid background + translucent card surfaces — llama.app design tokens */
-  --bg: #0d0d0d;                        /* = the site's dark --background (oklch(16% 0 0)) */
-  --panel: rgba(250, 250, 250, 0.04);   /* llama.app card fill: bg-foreground/4 (4% of #fafafa) */
-  --panel-strong: rgba(250, 250, 250, 0.08); /* the site's hover fill: bg-foreground/8 */
-  --panel-solid: #161616;                    /* --panel composited over --bg (opaque: sticky headers) */
-  --border: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.30);
-  --text: #fafafa;                      /* = the site's dark --foreground (oklch(98.5% 0 0)) */
-  --muted: #a1a1a1;
-  /* brand accent: official llama.cpp orange */
-  --accent: #f65e00;
+  /* llama.app dark tokens — oklch values are the source of truth (same as
+     the site), hex renderings in comments for reference */
+  --bg: oklch(16% 0 0);                        /* #0d0d0d — site --background */
+  --panel: rgba(250, 250, 250, 0.02);          /* site card fill: bg-foreground/2 */
+  --panel-strong: rgba(250, 250, 250, 0.08);   /* site hover fill: bg-foreground/8 */
+  --panel-solid: oklch(20.5% 0 0);             /* #171717 — --card/--popover (opaque: sticky headers, drawer, modals) */
+  --border: rgba(255, 255, 255, 0.15);         /* site --border (dark): white/15% */
+  --border-strong: rgba(255, 255, 255, 0.30);  /* site --input (dark): white/30% — secondary buttons, inputs */
+  --text: oklch(98.5% 0 0);                    /* #fafafa — site --foreground */
+  --muted: oklch(70.8% 0 0);                   /* #a1a1a1 — site --muted-foreground */
+  --muted-bg: oklch(26.9% 0 0);                /* #262626 — site --muted (surface): active nav, tracks */
+  /* brand accent: the site's --accent orange (renders #f65e00) — sparse only */
+  --accent: oklch(67.1967% 0.201986 42.2057);
+  /* status semantics — meanings unchanged; grounded in the site's palette
+     where a token exists (ok = chart-2 emerald, err = --destructive,
+     info = chart-4). warn keeps the llama.cpp amber: the site has no exact
+     warn token (its ambers are lighter). */
   --ok: #00bc7d;
   --warn: #fe9a00;
-  --err: #ff6467;
-  --info: #ad46ff;
-  --radius: 12px;   /* llama.app card radius: rounded-xl */
-  --radius-sm: 10px;
-  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
-  --mono: "Geist Mono", ui-monospace, "Cascadia Code", Consolas, "SF Mono", monospace;
+  --err: oklch(70.4% 0.191 22.216);            /* #ff6467 — site --destructive */
+  --info: oklch(62.7% 0.265 303.9);            /* #ad47ff — site --chart-4 */
+  --highlight: oklch(74.6% 0.16 232.661);      /* site --highlight (blue) */
+  --primary: oklch(92.2% 0 0);                 /* #e5e5e5 — site --primary */
+  --primary-fg: oklch(20.5% 0 0);              /* #171717 — site --primary-foreground */
+  --ring: oklch(55.6% 0 0);                    /* #737373 — site --ring (focus rings) */
+  /* radii — the site's vocabulary: rounded-2xl cards, its base radius, and
+     rounded-lg/md controls + inner blocks */
+  --radius-lg: 16px;   /* rounded-2xl: panel cards, floating surfaces */
+  --radius: 10px;      /* site --radius (.625rem): mid-size surfaces */
+  --radius-sm: 8px;    /* rounded-lg/md: buttons, inputs, nav, inner blocks */
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Oxygen-Sans", Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, "SF Mono", Monaco, "Cascadia Code", "Roboto Mono", Consolas, "Liberation Mono", Menlo, monospace;
 }
 
 * { box-sizing: border-box; }
@@ -70,10 +84,12 @@ body {
   width: 32px;
   height: 32px;
   flex: none;
-  border: 1px solid var(--border-strong);
-  background: var(--panel);
+  /* the site's icon buttons are borderless (rounded-md, muted glyph); the
+     transparent border keeps the box size identical to the bordered past */
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--muted);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background .15s ease, color .15s ease;
 }
@@ -84,9 +100,8 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-weight: 650;
+  font-weight: 600;
   font-size: 16px;
-  letter-spacing: 0.4px;
   white-space: nowrap;
 }
 .brand-logo {
@@ -94,6 +109,14 @@ body {
   height: 20px;
   flex: none;
   color: var(--text);
+}
+
+/* the site's header divider between logo and nav (h-5 w-px bg-border) */
+.topbar-divider {
+  width: 1px;
+  height: 20px;
+  flex: none;
+  background: var(--border);
 }
 
 .status-group {
@@ -144,9 +167,9 @@ body {
   gap: 7px;
   padding: 4px 12px;
   border-radius: 999px;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   background: var(--panel);
   white-space: nowrap;
 }
@@ -161,7 +184,7 @@ body {
 
 .badge-running    { color: var(--ok);    border-color: rgba(0, 188, 125, 0.4);  background: rgba(0, 188, 125, 0.08); }
 .badge-stopped,
-.badge-connecting { color: var(--muted); border-color: var(--border-strong);    background: var(--panel); }
+.badge-connecting { color: var(--muted); border-color: var(--border);           background: var(--panel); }
 .badge-starting,
 .badge-restarting { color: var(--warn);  border-color: rgba(254, 154, 0, 0.4); background: rgba(254, 154, 0, 0.08); }
 .badge-error      { color: var(--err);   border-color: rgba(255, 100, 103, 0.45); background: rgba(255, 100, 103, 0.09); }
@@ -182,34 +205,38 @@ body {
 
 .btn {
   appearance: none;
+  /* the site's secondary button (dark): border-input (white/30%) +
+     bg-input/30 (white/9%), rounded-lg, flat — no blur, no shadow */
   border: 1px solid var(--border-strong);
-  background: var(--panel);
+  background: rgba(250, 250, 250, 0.09);
   color: var(--text);
   font-family: inherit;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   padding: 7px 16px;
-  /* llama.app card radius (rounded-xl), shared by buttons and cards */
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
-  backdrop-filter: blur(8px);
 }
 
-.btn:hover:not(:disabled) { background: var(--panel-strong); border-color: rgba(255,255,255,0.45); }
+.btn:hover:not(:disabled) { background: rgba(250, 250, 250, 0.16); border-color: rgba(255,255,255,0.45); }
 .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
 /* an <a> rendered as a .btn (dashboard Chat UI link, #185) */
 a.btn { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
 
+/* the site's primary button: bg-primary + hover:bg-primary/80 */
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #0d0d0d;
-  font-weight: 600;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-fg);
+  font-weight: 500;
 }
-.btn-primary:hover:not(:disabled) { background: #ff7a21; border-color: #ff7a21; }
+.btn-primary:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--primary) 80%, transparent);
+  border-color: color-mix(in oklab, var(--primary) 80%, transparent);
+}
 
 .btn-start {
   background: rgba(0, 188, 125, 0.16);
@@ -285,8 +312,8 @@ a.btn { display: inline-flex; align-items: center; gap: 6px; text-decoration: no
 }
 
 .nav-icon {
-  width: 19px;
-  height: 19px;
+  width: 18px;
+  height: 18px;
   flex: none;
   opacity: 0.9;
 }
@@ -300,12 +327,14 @@ a.btn { display: inline-flex; align-items: center; gap: 6px; text-decoration: no
   transition: max-width 0.18s ease, opacity 0.14s ease, transform 0.18s ease;
 }
 
-.nav-item:hover { background: var(--panel); color: var(--text); }
+.nav-item:hover { background: var(--panel-strong); color: var(--text); }
 
+/* the site's sidebar active item: muted surface fill + foreground text
+   (--sidebar-accent / --sidebar-accent-foreground) — neutral, no brand tint */
 .nav-item.active {
-  background: rgba(246, 94, 0, 0.14);
-  border-color: rgba(246, 94, 0, 0.35);
-  color: #ffb38a;
+  background: var(--muted-bg);
+  border-color: transparent;
+  color: var(--text);
 }
 
 .sidebar.collapsed {
@@ -348,11 +377,13 @@ main {
 .page { display: flex; flex-direction: column; gap: 16px; }
 .hidden { display: none !important; }
 
+/* the site's panel card: rounded-2xl, 1px border-border, flat bg-foreground/2
+   fill, p-6 — no shadow, no blur */
 .card {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 18px;
+  border-radius: var(--radius-lg);
+  padding: 24px;
 }
 
 .card h2 {
@@ -464,7 +495,7 @@ middle, fact foot (cores/GHz, GB, temp/power). */
 .metric-empty {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   padding: 18px;
   color: var(--muted);
   font-size: 12.5px;
@@ -752,7 +783,8 @@ textarea {
   font-family: inherit;
   font-size: 14px;
   color: var(--text);
-  background: rgba(0, 0, 0, 0.35);
+  /* the site's input: bg-background + border-input (white/30%), rounded-md */
+  background: var(--bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   padding: 8px 11px;
@@ -762,9 +794,10 @@ textarea {
 
 textarea { font-family: var(--mono); font-size: 13px; resize: vertical; }
 
+/* the site's focus: border-ring + a 3px ring-ring/50 ring (neutral, not brand) */
 input:focus, select:focus, textarea:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(246, 94, 0, 0.18);
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 50%, transparent);
 }
 
 select {
@@ -784,12 +817,13 @@ input[type="checkbox"] {
   flex: none;
   border: 1px solid var(--border-strong);
   border-radius: 5px;
-  background: rgba(0, 0, 0, 0.35);
+  background: var(--bg);
   cursor: pointer;
   position: relative;
 }
 
-input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+/* the site's checkbox: checked = bg-primary + primary-foreground check */
+input[type="checkbox"]:checked { background: var(--primary); border-color: var(--primary); }
 
 input[type="checkbox"]:checked::after {
   content: "";
@@ -798,7 +832,7 @@ input[type="checkbox"]:checked::after {
   top: 1px;
   width: 5px;
   height: 10px;
-  border: solid #fff;
+  border: solid var(--primary-fg);
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
 }
@@ -899,9 +933,11 @@ body.nav-locked { overflow: hidden; }
     height: 100%;
     min-height: 0;
     padding: 14px 14px 24px;
-    background: var(--bg);
-    border-right: 1px solid var(--border-strong);
-    box-shadow: 14px 0 44px rgba(0, 0, 0, 0.55);
+    /* the site's overlay surfaces: --popover fill, --sidebar-border
+       (white/10%), and its dark popover shadow */
+    background: var(--panel-solid);
+    border-right: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: 0 0 0 1px rgb(0 0 0 / 0.7), 0 16px 40px -8px rgb(0 0 0 / 0.6);
     transform: translateX(-105%);
     transition: transform 0.22s ease;
     overflow-y: auto;
@@ -999,7 +1035,7 @@ fieldset.fieldset {
   margin: 18px 0 0;
   padding: 16px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: rgba(0, 0, 0, 0.18);
 }
 
@@ -1124,7 +1160,7 @@ fieldset.fieldset legend {
   width: min(340px, calc(100vw - 32px));
   background: rgba(32, 32, 32, 0.92);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   padding: 14px 16px;
   backdrop-filter: blur(12px);
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
@@ -1195,12 +1231,15 @@ fieldset.fieldset legend {
 }
 .update-overlay[hidden] { display: none; }
 .update-modal {
-  background: #1f1f1f;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
+  /* the site's popover surface: --popover fill, border-border, its dark
+     popover shadow */
+  background: var(--panel-solid);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
   padding: 28px 30px;
   width: min(420px, 100%);
   text-align: center;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.7), 0 16px 40px -8px rgb(0 0 0 / 0.6);
 }
 .update-modal-spinner {
   width: 34px;
@@ -1447,10 +1486,10 @@ fieldset.fieldset legend {
 code {
   font-family: var(--mono);
   font-size: 0.92em;
+  /* the site's inline code: bg-foreground/6, rounded-md, no border */
   background: rgba(250, 250, 250, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.09);
   padding: 1px 5px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 .banner {
@@ -1515,7 +1554,7 @@ code {
 
 .models-list { display: flex; flex-direction: column; gap: 10px; }
 
-/* one card per model, stacked: app card style (12px radius, 4% fill) */
+/* one card per model, stacked: compact list card (base radius, 2% fill) */
 .model-card {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
