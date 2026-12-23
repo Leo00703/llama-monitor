@@ -223,6 +223,7 @@ class LaunchSettings(BaseModel):
     slots: int = -1  # -1 = auto
     cont_batching: str = "auto"  # auto | on | off
     kv_unified: str = "auto"  # auto | on | off
+    kv_unified_preempt: bool = True  # False → --no-kv-unified-preempt (requires unified KV; #205)
 
     # network & observability
     # 127.0.0.1 = llama.cpp's own default (#92): reach the server through

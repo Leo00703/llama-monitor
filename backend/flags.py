@@ -396,6 +396,10 @@ def _r_kv_unified(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return None  # auto: server default (enabled when slots is auto)
 
 
+def _r_kv_unified_preempt(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--no-kv-unified-preempt"] if not s.kv_unified_preempt else None
+
+
 def _r_host(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--host", s.host]
 
@@ -619,6 +623,7 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("slots", _r_slots),
     ("cont_batching", _r_cont_batching),
     ("kv_unified", _r_kv_unified),
+    ("kv_unified_preempt", _r_kv_unified_preempt),
     ("host", _r_host),
     ("port", _r_port),
     ("api_key", _r_api_key),

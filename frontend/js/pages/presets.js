@@ -64,6 +64,7 @@ const Presets = {
     ["pf-slots", "slots", "int"],
     ["pf-cb", "cont_batching", "str"],
     ["pf-kvu", "kv_unified", "str"],
+    ["pf-kvpreempt", "kv_unified_preempt", "bool"],
     ["pf-host", "host", "str"],
     ["pf-port", "port", "int"],
     ["pf-apikey", "api_key", "str"],
@@ -99,7 +100,7 @@ const Presets = {
       ngram_map_k4v: { size_n: 12, size_m: 48, min_hits: 1 },
       ngram_mod: { n_match: 24, n_min: 48, n_max: 64 },
     },
-    slots: -1, cont_batching: "auto", kv_unified: "auto",
+    slots: -1, cont_batching: "auto", kv_unified: "auto", kv_unified_preempt: true,
     host: "127.0.0.1", port: 9931, api_key: "",
     jinja: true, reasoning_preserve: false,
     reasoning: "auto", reasoning_effort: "", reasoning_format: "",
@@ -436,11 +437,25 @@ const Presets = {
     return launch;
   },
 
+  defaultsFor(path) {
+    let o = this.DEFAULTS;
+    for (const k of path.split(".")) {
+      if (o == null) return undefined;
+      o = o[k];
+    }
+    return o;
+  },
+
   fillFields(launch) {
     for (const [id, path, type] of this.FIELDS) {
       const el = document.getElementById(id);
       const v = this.getPath(launch, path);
-      if (type === "bool") el.checked = !!v;
+      if (type === "bool") {
+        // presets saved before a bool field existed lack the key: fall back to
+        // the DEFAULTS value, else opening an old preset would silently flip
+        // default-true fields off on the next save
+        el.checked = v == null ? !!this.defaultsFor(path) : !!v;
+      }
       else if (type === "strlist" || type === "intlist") el.value = (v || []).join(",");
       else el.value = v == null ? "" : v;
     }
