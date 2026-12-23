@@ -293,7 +293,7 @@ setTimeout(function () {
                 <div class="field"><label class="field-label" for="pf-mmproj">mmproj / vision projector (optional)</label><input type="text" id="pf-mmproj" list="mmproj-datalist" spellcheck="false"></div>
                 <div class="field"><label class="field-label" for="pf-lora">LoRA adapters (--lora, comma separated, relative to models root)</label><input type="text" id="pf-lora" placeholder="e.g. loras/style.gguf" spellcheck="false"></div>
                 <div class="field"><label class="check"><input type="checkbox" id="pf-loriano"><span>Load LoRA without applying (--lora-init-without-apply)</span></label></div>
-                <div class="field"><label class="field-label" for="pf-ctx">Context size (-c)</label><input type="number" id="pf-ctx" min="0" step="256"></div>
+                <div class="field"><label class="field-label" for="pf-ctx">Context size (-c, 0 = model native)</label><input type="number" id="pf-ctx" min="0" step="256"></div>
                 <div class="field"><label class="field-label" for="pf-ngl">GPU layers to offload (-ngl)</label><input type="number" id="pf-ngl" min="0" step="1"></div>
                 <div class="field"><label class="field-label" for="pf-ncmoe">MoE layers on CPU (--n-cpu-moe, 0 = off)</label><input type="number" id="pf-ncmoe" min="0" step="1"></div>
                 <div class="field"><label class="check"><input type="checkbox" id="pf-cpumoe"><span>Keep ALL MoE weights in CPU (--cpu-moe)</span></label></div>
@@ -325,6 +325,12 @@ setTimeout(function () {
                 <b>off</b> = keep the tables fully resident in RAM.
                 Needs a llama-server build from ~Sep 2026 or newer; older builds drop the flag with a warning.
               </p>
+              <div class="field-hint">
+                Context size: <b>0</b> = load the model's native context (llama-server's own
+                default — the panel then omits <b>-c</b>). Huge native contexts can exhaust
+                VRAM/RAM; the "Auto fit memory" option in the section below (--fit) lets the
+                server size the context to what fits.
+              </div>
               <div class="field-hint">
                 MoE expert cache: keeps the most-used experts of CPU-resident MoE layers in
                 device memory for small batches. Only matters when experts stay in host RAM

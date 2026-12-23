@@ -173,7 +173,7 @@ class LaunchSettings(BaseModel):
     # extra_flags for scaling.
     lora: list[str] = Field(default_factory=list)
     lora_init_without_apply: bool = False  # --lora-init-without-apply
-    context_size: int = 4096
+    context_size: int = 0  # 0 = the model's native context (-c omitted; #188)
     n_gpu_layers: int = 99
     n_cpu_moe: int = 0
     # MoE / dense CPU offload + expert cache (#191). The cache only matters

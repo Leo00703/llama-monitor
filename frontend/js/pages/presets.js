@@ -83,7 +83,7 @@ const Presets = {
 
   DEFAULTS: {
     model: "", alias: "", mmproj: "", lora: [], lora_init_without_apply: false,
-    context_size: 4096, n_gpu_layers: 99, n_cpu_moe: 0,
+    context_size: 0, n_gpu_layers: 99, n_cpu_moe: 0,
     cpu_moe: false, n_cpu_ffn: 0, moe_cache_mib: 0, moe_cache_cpu_share: 0,
     override_tensors: [], flash_attn: "auto", cache_type_k: "f16", cache_type_v: "f16",
     load_mode: "mmap", lazy_mode: "auto", tensor_split: [], main_gpu: 0, split_mode: "layer",
@@ -278,6 +278,7 @@ const Presets = {
     const chips = [];
     if (p.alias) chips.push(`<span class="chip">${UI.esc(p.alias)}</span>`);
     if (p.context_size) chips.push(`<span class="chip chip-params">${Number(p.context_size).toLocaleString()} ctx</span>`);
+    else if (p.context_size === 0) chips.push(`<span class="chip chip-params">native ctx</span>`);
     // KV cache quant chip (#80): one token when K/V match, K/V order when mixed
     {
       const ctk = p.cache_type_k || "f16";
