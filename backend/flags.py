@@ -105,8 +105,8 @@ def validate_settings(
             "split-mode 'tensor' is incompatible with quantized KV cache"
         )
 
-    if (s.moe_cache_mib > 0 or s.moe_cache_cpu_share > 0) and not (
-            s.cpu_moe or s.n_cpu_moe > 0 or s.override_tensors):
+    if ((s.moe_cache_mib > 0 or s.moe_cache_cpu_share > 0) and not s.moe_cache_fit
+            and not (s.cpu_moe or s.n_cpu_moe > 0 or s.override_tensors)):
         # (#191) the expert cache holds the most-used experts of the MoE
         # weights kept in HOST memory — with everything on the GPU there is
         # nothing to cache and the flag just wastes the reservation
@@ -208,6 +208,10 @@ def _r_moe_cache_mib(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
 def _r_moe_cache_cpu_share(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return (["--moe-cache-cpu-share", f"{s.moe_cache_cpu_share:.4g}"]
             if s.moe_cache_cpu_share > 0 else None)
+
+
+def _r_moe_cache_fit(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--moe-cache-fit"] if s.moe_cache_fit else None
 
 
 def _r_override(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
@@ -590,6 +594,7 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("n_cpu_ffn", _r_n_cpu_ffn),
     ("moe_cache_mib", _r_moe_cache_mib),
     ("moe_cache_cpu_share", _r_moe_cache_cpu_share),
+    ("moe_cache_fit", _r_moe_cache_fit),
     ("override_tensors", _r_override),
     ("cache_type_k", _r_ctk),
     ("cache_type_v", _r_ctv),

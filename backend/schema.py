@@ -183,6 +183,7 @@ class LaunchSettings(BaseModel):
     n_cpu_ffn: int = 0  # --n-cpu-ffn: dense FFN of the first N layers in CPU
     moe_cache_mib: int = Field(0, ge=0)  # --moe-cache-mib (0 = disabled)
     moe_cache_cpu_share: float = Field(0.0, ge=0.0, le=1.0)  # --moe-cache-cpu-share
+    moe_cache_fit: bool = False  # --moe-cache-fit: server picks the unset MoE cache args (#204)
     override_tensors: list[str] = Field(default_factory=list)
     cache_type_k: str = "f16"
     cache_type_v: str = "f16"
