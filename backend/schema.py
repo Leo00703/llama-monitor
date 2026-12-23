@@ -243,6 +243,8 @@ class LaunchSettings(BaseModel):
     port: int = Field(9931, ge=1, le=65535)
     api_key: str = ""
     jinja: bool = True
+    prompt_hints: bool = True  # False → --prompt-hints off (#207)
+    chat_input_special: bool = True  # False → --no-chat-input-special (#207)
     reasoning_preserve: bool = False
     # reasoning / thinking controls (#193) — launch-level server defaults;
     # "auto" / "" / -1 = unset (the server default applies, no flag emitted).

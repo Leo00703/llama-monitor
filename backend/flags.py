@@ -444,6 +444,14 @@ def _r_jinja(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--jinja"] if s.jinja else ["--no-jinja"]
 
 
+def _r_prompt_hints(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--prompt-hints", "off"] if not s.prompt_hints else None
+
+
+def _r_chat_input_special(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--no-chat-input-special"] if not s.chat_input_special else None
+
+
 def _r_reasoning(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--reasoning-preserve"] if s.reasoning_preserve else ["--no-reasoning-preserve"]
 
@@ -661,6 +669,8 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("port", _r_port),
     ("api_key", _r_api_key),
     ("jinja", _r_jinja),
+    ("prompt_hints", _r_prompt_hints),
+    ("chat_input_special", _r_chat_input_special),
     ("reasoning_preserve", _r_reasoning),
     ("reasoning_mode", _r_reasoning_mode),
     ("reasoning_effort", _r_reasoning_effort),

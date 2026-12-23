@@ -74,6 +74,8 @@ const Presets = {
     ["pf-port", "port", "int"],
     ["pf-apikey", "api_key", "str"],
     ["pf-jinja", "jinja", "bool"],
+    ["pf-prompt-hints", "prompt_hints", "bool"],
+    ["pf-chatspecial", "chat_input_special", "bool"],
     ["pf-reasoning", "reasoning_preserve", "bool"],
     /* reasoning / thinking controls (#193) */
     ["pf-reasoning-mode", "reasoning", "str"],
@@ -109,7 +111,7 @@ const Presets = {
     },
     slots: -1, cont_batching: "auto", kv_unified: "auto", kv_unified_preempt: true,
     host: "127.0.0.1", port: 9931, api_key: "",
-    jinja: true, reasoning_preserve: false,
+    jinja: true, reasoning_preserve: false, prompt_hints: true, chat_input_special: true,
     reasoning: "auto", reasoning_effort: "", reasoning_format: "",
     reasoning_budget: -1, reasoning_budget_message: "",
     fit: false, fit_ctx: 0, fit_target: [], extra_flags: "", apply_extra_flags: true,
