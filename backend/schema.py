@@ -213,6 +213,14 @@ class LaunchSettings(BaseModel):
     batch_size: int = 2048
     micro_batch: int = 512
     cache_reuse: int = 0  # 0 = off
+    # Prompt cache family (#206): cache_ram caps the RAM prompt cache (server
+    # default 8192 MiB); -1 = omit, 0 = disable. The disk cache stores prompt
+    # tokens on disk and requires the RAM cache.
+    cache_ram: int = Field(-1, ge=-1)
+    cache_idle_slots: bool = True  # False → --no-cache-idle-slots
+    cache_disk: str = ""  # --cache-disk: disk prompt cache directory
+    cache_disk_max_mib: int = 0  # 0 = omit (server default: no limit)
+    cache_disk_min_tokens: int = 0  # 0 = omit (server default 1024)
 
     # speculative decoding
     spec: SpecSettings = Field(default_factory=SpecSettings)

@@ -35,6 +35,11 @@ const Presets = {
     ["pf-b", "batch_size", "int"],
     ["pf-ub", "micro_batch", "int"],
     ["pf-reuse", "cache_reuse", "int0"],
+    ["pf-cram", "cache_ram", "int"],
+    ["pf-cacheidle", "cache_idle_slots", "bool"],
+    ["pf-cachedisk", "cache_disk", "str"],
+    ["pf-cachediskmax", "cache_disk_max_mib", "int"],
+    ["pf-cachediskmin", "cache_disk_min_tokens", "int"],
     /* spec.spec_type is handled separately (select + ngram checkboxes,
        stored as a comma list) */
     ["pf-draft", "spec.draft_model", "str"],
@@ -91,6 +96,8 @@ const Presets = {
     override_tensors: [], flash_attn: "auto", cache_type_k: "f16", cache_type_v: "f16",
     load_mode: "mmap", lazy_mode: "auto", tensor_split: [], main_gpu: 0, split_mode: "layer",
     threads: 0, threads_batch: 0, batch_size: 2048, micro_batch: 512, cache_reuse: 0,
+    cache_ram: -1, cache_idle_slots: true, cache_disk: "", cache_disk_max_mib: 0,
+    cache_disk_min_tokens: 0,
     spec: {
       spec_type: "none", draft_model: "", draft_n_max: 3, draft_n_min: 0, draft_conf_min: 0,
       draft_ngl: "", draft_device: "", draft_cache_type_k: "", draft_cache_type_v: "",

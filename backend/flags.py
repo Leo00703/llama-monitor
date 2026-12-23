@@ -116,6 +116,12 @@ def validate_settings(
             "has nothing to cache"
         )
 
+    if s.cache_disk and s.cache_ram == 0:
+        warnings.append(
+            "--cache-disk requires the RAM prompt cache (--cache-ram) — with the "
+            "RAM cache disabled the disk cache never fills"
+        )
+
     return warnings, errors
 
 
@@ -279,6 +285,28 @@ def _r_ubatch(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
 
 def _r_cache_reuse(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     return ["--cache-reuse", str(s.cache_reuse)] if s.cache_reuse > 0 else None
+
+
+def _r_cache_ram(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--cache-ram", str(s.cache_ram)] if s.cache_ram >= 0 else None
+
+
+def _r_cache_idle_slots(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--no-cache-idle-slots"] if not s.cache_idle_slots else None
+
+
+def _r_cache_disk(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return ["--cache-disk", s.cache_disk] if s.cache_disk else None
+
+
+def _r_cache_disk_max_mib(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return (["--cache-disk-max-size", str(s.cache_disk_max_mib)]
+            if s.cache_disk_max_mib > 0 else None)
+
+
+def _r_cache_disk_min_tokens(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    return (["--cache-disk-min-tokens", str(s.cache_disk_min_tokens)]
+            if s.cache_disk_min_tokens > 0 else None)
 
 
 def _ngram_flags(spec: SpecSettings) -> list[str]:
@@ -613,6 +641,11 @@ FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[lis
     ("batch_size", _r_batch),
     ("micro_batch", _r_ubatch),
     ("cache_reuse", _r_cache_reuse),
+    ("cache_ram", _r_cache_ram),
+    ("cache_idle_slots", _r_cache_idle_slots),
+    ("cache_disk", _r_cache_disk),
+    ("cache_disk_max_mib", _r_cache_disk_max_mib),
+    ("cache_disk_min_tokens", _r_cache_disk_min_tokens),
     ("spec", _r_spec),
     ("spec_draft_ngl", _r_draft_ngl),
     ("spec_draft_device", _r_draft_device),
