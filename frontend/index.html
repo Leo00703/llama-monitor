@@ -353,6 +353,23 @@ setTimeout(function () {
             </fieldset>
 
             <fieldset class="fieldset">
+              <legend>Router mode (multi-model server)</legend>
+              <div class="grid2">
+                <div class="field"><label class="field-label" for="pf-modelsdir">Models directory (--models-dir, absolute or ~)</label><input type="text" id="pf-modelsdir" spellcheck="false"></div>
+                <div class="field"><label class="field-label" for="pf-modelspreset">Models preset INI (--models-preset)</label><input type="text" id="pf-modelspreset" spellcheck="false"></div>
+                <div class="field"><label class="field-label" for="pf-modelsmax">Max models loaded at once (--models-max, 0 = unlimited)</label><input type="number" id="pf-modelsmax" min="0" step="1"></div>
+                <div class="field"><label class="field-label" for="pf-modelsmargin">Memory margin per device, MiB (--models-memory-margin, 0 = off)</label><input type="number" id="pf-modelsmargin" min="0" step="128"></div>
+                <div class="field"><label class="check"><input type="checkbox" id="pf-modelsautoload" checked><span>Auto-load models on request (uncheck for --no-models-autoload)</span></label></div>
+              </div>
+              <div class="field muted small" id="pf-router-hint" hidden>
+                Router mode is on: the server picks the model per request, so the
+                model path above is unused. A router preset can reference any
+                Hugging Face repo — the server may download models on start
+                (load-on-startup) or on the first request (autoload).
+              </div>
+            </fieldset>
+
+            <fieldset class="fieldset">
               <legend>Multi-GPU</legend>
               <div class="grid3">
                 <div class="field"><label class="field-label" for="pf-ts">Tensor split (--tensor-split, e.g. 8,16)</label><input type="text" id="pf-ts" spellcheck="false"></div>

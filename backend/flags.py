@@ -39,7 +39,24 @@ def validate_settings(
     warnings: list[str] = []
     errors: list[str] = []
 
-    if not s.model.strip():
+    # router mode (#208): the server picks the model per request, so the
+    # model path is unused — and mutually exclusive with the router sources
+    router = bool(s.models_dir.strip() or s.models_preset.strip())
+    if router:
+        if s.model.strip():
+            errors.append(
+                "model path is set together with router mode (models_dir / "
+                "models_preset) — the two are mutually exclusive"
+            )
+        if s.models_dir.strip() and not Path(s.models_dir).expanduser().is_dir():
+            errors.append(
+                f"models_dir is not a directory: {Path(s.models_dir).expanduser()}"
+            )
+        if s.models_preset.strip() and not Path(s.models_preset).expanduser().is_file():
+            errors.append(
+                f"models_preset file not found: {Path(s.models_preset).expanduser()}"
+            )
+    elif not s.model.strip():
         errors.append("model path is empty")
 
     if models_root is not None and not models_root.is_dir():
@@ -158,6 +175,47 @@ def _r_model(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
     if not s.model.strip():
         return None
     return ["-m", c.resolve(s.model)]
+
+
+# --- router / multi-model server mode (#196 phase 1, #208) ----------------
+# every router flag is gated on router mode; the sources are user paths
+# (absolute or ~), NOT models-root-relative like the model fields.
+
+def _router_mode(s: LaunchSettings) -> bool:
+    return bool(s.models_dir.strip() or s.models_preset.strip())
+
+
+def _r_models_dir(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    if not s.models_dir.strip():
+        return None
+    return ["--models-dir", str(Path(s.models_dir).expanduser())]
+
+
+def _r_models_preset(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    if not s.models_preset.strip():
+        return None
+    return ["--models-preset", str(Path(s.models_preset).expanduser())]
+
+
+def _r_models_max(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # 4 = the server default: emitted only when changed
+    if not _router_mode(s) or s.models_max == 4:
+        return None
+    return ["--models-max", str(s.models_max)]
+
+
+def _r_models_memory_margin(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # 0 = off = the server default
+    if not _router_mode(s) or s.models_memory_margin == 0:
+        return None
+    return ["--models-memory-margin", str(s.models_memory_margin)]
+
+
+def _r_models_autoload(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
+    # true = the server default
+    if not _router_mode(s) or s.models_autoload:
+        return None
+    return ["--no-models-autoload"]
 
 
 def _r_alias(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
@@ -623,6 +681,11 @@ def _r_extra(s: LaunchSettings, c: FlagContext) -> Optional[list[str]]:
 
 FLAG_RULES: list[tuple[str, Callable[[LaunchSettings, FlagContext], Optional[list[str]]]]] = [
     ("model", _r_model),
+    ("models_dir", _r_models_dir),
+    ("models_preset", _r_models_preset),
+    ("models_max", _r_models_max),
+    ("models_memory_margin", _r_models_memory_margin),
+    ("models_autoload", _r_models_autoload),
     ("alias", _r_alias),
     ("mmproj", _r_mmproj),
     ("lora", _r_lora),

@@ -8,6 +8,12 @@ const Presets = {
   /* element id -> launch path, type */
   FIELDS: [
     ["pf-model", "model", "str"],
+    /* router / multi-model server mode (#196 phase 1, #208) */
+    ["pf-modelsdir", "models_dir", "str"],
+    ["pf-modelspreset", "models_preset", "str"],
+    ["pf-modelsmax", "models_max", "int"],
+    ["pf-modelsmargin", "models_memory_margin", "int0"],
+    ["pf-modelsautoload", "models_autoload", "bool"],
     ["pf-alias", "alias", "str"],
     ["pf-mmproj", "mmproj", "str"],
     ["pf-lora", "lora", "strlist"],
@@ -92,6 +98,9 @@ const Presets = {
 
   DEFAULTS: {
     model: "", alias: "", mmproj: "", lora: [], lora_init_without_apply: false,
+    /* router / multi-model server mode (#196 phase 1, #208) */
+    models_dir: "", models_preset: "", models_max: 4, models_memory_margin: 0,
+    models_autoload: true,
     context_size: 0, n_gpu_layers: 99, n_cpu_moe: 0,
     cpu_moe: false, n_cpu_ffn: 0, moe_cache_mib: 0, moe_cache_cpu_share: 0,
     moe_cache_fit: false,
@@ -146,7 +155,18 @@ const Presets = {
     });
     this.loadSpecGating().then((supported) => this.applySpecGating(supported));
     document.getElementById("pf-model").addEventListener("change", () => this.suggestMmproj());
+    /* router mode disables the model path (mutually exclusive, #208) */
+    for (const id of ["pf-modelsdir", "pf-modelspreset"]) {
+      document.getElementById(id).addEventListener("input", () => this.syncRouterFields());
+    }
     this.showList();
+  },
+
+  syncRouterFields() {
+    const router = !!(document.getElementById("pf-modelsdir").value.trim()
+                      || document.getElementById("pf-modelspreset").value.trim());
+    document.getElementById("pf-model").disabled = router;
+    document.getElementById("pf-router-hint").hidden = !router;
   },
 
   /* ---------------- model browser integration ---------------- */
@@ -469,6 +489,7 @@ const Presets = {
       else el.value = v == null ? "" : v;
     }
     this.setSpecTypeUI(this.getPath(launch, "spec.spec_type") || "none");
+    this.syncRouterFields();
   },
 
   applyDefaults(launch) {

@@ -167,6 +167,17 @@ class LaunchSettings(BaseModel):
     model: str = ""
     alias: str = ""
     mmproj: str = ""
+    # router / multi-model server mode (#196 phase 1, #208): one llama-server
+    # hosting many models, routing each request by its "model" field. Router
+    # mode = models_dir or models_preset set; -m/--model is then unused
+    # (mutually exclusive — validate_settings enforces it).
+    models_dir: str = ""  # --models-dir: directory of models
+    models_preset: str = ""  # --models-preset: INI file of model presets
+    models_max: int = Field(4, ge=0)  # --models-max (0 = unlimited)
+    # MiB of device memory kept free per device (LRU-unload until a new
+    # model fits); 0 = off (the server default)
+    models_memory_margin: int = Field(0, ge=0)  # --models-memory-margin
+    models_autoload: bool = True  # False → --no-models-autoload
     # LoRA adapters (#197) — resolved against models_root like model/mmproj.
     # Per-adapter scaling (--lora-scaled FNAME:SCALE) is deliberately not a
     # field: the colon is ambiguous with Windows drive letters — use
