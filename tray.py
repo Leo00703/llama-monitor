@@ -1,8 +1,11 @@
-"""llama-monitor system-tray launcher (Windows).
+"""llama-monitor system-tray launcher (Windows + macOS).
 
-Embeds the FastAPI panel (uvicorn) in a daemon thread and shows a system-tray
-icon (pystray) that mirrors server state and offers start / stop / open-panel.
-Build into a single .exe with PyInstaller (see build_exe.bat / CI).
+Embeds the FastAPI panel (uvicorn) in a daemon thread and shows a tray icon
+(pystray) that mirrors server state and offers start / stop / restart /
+preset switching / open-panel / update / quit. Windows: the classic system
+tray, built into a single .exe with PyInstaller (build_exe.bat / CI).
+macOS: a menu bar item via pystray's Cocoa backend (pyobjc-framework-Cocoa,
+requirements-tray.txt with a darwin marker).
 """
 
 from __future__ import annotations
@@ -126,7 +129,7 @@ def _bootstrap_failure(exc: BaseException) -> int:
                 f"is not installed in this Python environment.\n\n{fix}\n\n"
                 f"Details: {log_path}"
             )
-        else:
+        elif os.name == "nt":
             body = (
                 "A required runtime component could not be loaded.\n\n"
                 "This usually means antivirus software quarantined or is still\n"
@@ -138,23 +141,34 @@ def _bootstrap_failure(exc: BaseException) -> int:
                 "3. Re-download the executable (git pull or the in-app update).\n\n"
                 f"Details: {log_path}"
             )
+        else:
+            body = (
+                "A required runtime component could not be loaded.\n\n"
+                "1. Wait a moment, then start llama-monitor again.\n"
+                "2. If it keeps failing, reinstall the app, or from a checkout\n"
+                "   run: pip install -r requirements.txt\n\n"
+                f"Details: {log_path}"
+            )
         try:
             import subprocess
-            # (#145) real newlines inside a single-quoted PowerShell string are
-            # legal; `n only expands in DOUBLE-quoted strings — the old
-            # \n->`n replace made the dialog render literal backtick-n dots.
-            ps = ("Add-Type -AssemblyName System.Windows.Forms; "
-                  "[System.Windows.Forms.MessageBox]::Show('"
-                  + body.replace("'", "''")
-                  + "', 'llama-monitor - startup failed')")
-            subprocess.Popen(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                 "-Command", ps],
-                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                               | 0x0200),  # + CREATE_NEW_PROCESS_GROUP
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            if os.name == "nt":
+                # (#145) real newlines inside a single-quoted PowerShell string
+                # are legal; `n only expands in DOUBLE-quoted strings — the old
+                # \n->`n replace made the dialog render literal backtick-n dots.
+                ps = ("Add-Type -AssemblyName System.Windows.Forms; "
+                      "[System.Windows.Forms.MessageBox]::Show('"
+                      + body.replace("'", "''")
+                      + "', 'llama-monitor - startup failed')")
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                     "-Command", ps],
+                    creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                                   | 0x0200),  # + CREATE_NEW_PROCESS_GROUP
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif sys.platform == "darwin":
+                _osascript_dialog("llama-monitor — startup failed", body)
         except Exception:
             pass
 
@@ -280,10 +294,13 @@ log = logging.getLogger("llama-monitor.tray")
 
 _state = {"state": "stopped", "label": "Starting…", "error": ""}
 _preset_id = ""
+_server_port: Optional[int] = None
+_presets_cache: list = []
 _mark: Optional[Image.Image] = None
 _dot_cache: dict = {}
 _icon: Optional[pystray.Icon] = None
 _mutex = None
+_instance_lock = None  # open flock() fd (posix single-instance)
 _stop = threading.Event()
 _config_ref: Optional[AppConfig] = None
 _panel_browser_url = ""
@@ -343,15 +360,24 @@ def load_mark() -> Image.Image:
     return _mark
 
 
+def _icon_size() -> int:
+    """The mark's rendered size. macOS status items display at their native
+    point size — the 64px tray art would tower over the menu bar, so the
+    mac icon is drawn at menu-bar scale (#203). Windows scales its own tray
+    art, so it keeps the full size."""
+    return 18 if sys.platform == "darwin" else TRAY_SIZE
+
+
 def dot_image(color) -> Image.Image:
     """The mark with a small status dot in the corner, cached per colour."""
-    key = tuple(color)
+    size = _icon_size()
+    key = (tuple(color), size)
     if key in _dot_cache:
         return _dot_cache[key]
-    img = load_mark().resize((TRAY_SIZE, TRAY_SIZE), Image.Resampling.LANCZOS).copy()
+    img = load_mark().resize((size, size), Image.Resampling.LANCZOS).copy()
     draw = ImageDraw.Draw(img)
-    r = TRAY_SIZE // 8
-    cx = cy = TRAY_SIZE - r - 1
+    r = max(2, size // 8)
+    cx = cy = size - r - 1
     draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(0, 0, 0, 255))
     r2 = max(2, r - 2)
     draw.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], fill=(*color, 255))
@@ -386,14 +412,49 @@ def apply_state(icon: pystray.Icon, state: str, error: str = "") -> None:
 
 
 def _post_ui(icon: pystray.Icon) -> bool:
-    """Marshal a UI refresh onto the icon thread (win32 only). Returns False
-    when the icon must be mutated inline (other backends / window not up yet,
-    where no popup can be open to race against)."""
+    """Marshal a UI refresh onto the icon's UI thread. Returns False when the
+    icon must be mutated inline (backends without a status-bar queue assert).
+
+    win32: PostMessageW onto the message loop (#142 — the popup-menu race).
+    darwin: performSelectorOnMainThread — BoardServices asserts its run-loop
+    queue (NSStatusItem setMenu/setStatusImage from a foreign thread traps
+    the process with SIGTRAP), so the hop is a hard requirement (#203)."""
+    if os.name != "nt":
+        if sys.platform == "darwin":
+            return _post_ui_cocoa(icon)
+        return False
     hwnd = getattr(icon, "_hwnd", None)
-    if os.name != "nt" or not hwnd:
+    if not hwnd:
         return False
     ctypes.windll.user32.PostMessageW(hwnd, WM_APP_TRAY_UI, 0, 0)
     return True
+
+
+_cocoa_drainer = None
+
+
+def _post_ui_cocoa(icon: pystray.Icon) -> bool:
+    from Foundation import NSObject
+
+    global _cocoa_drainer
+    if _cocoa_drainer is None:
+        class _Drainer(NSObject):
+            # pyobjc turns EVERY underscore in a method name into a colon in
+            # the selector (lm_drain_ -> "lm:drain:"): one underscore == one
+            # argument == selector "drain:"
+            def drain_(self, payload):
+                _apply_ui_now(payload)
+
+        _cocoa_drainer = _Drainer.alloc().init()
+    try:
+        _cocoa_drainer.performSelectorOnMainThread_withObject_waitUntilDone_(
+            "drain:", icon, False)
+        return True
+    except Exception:
+        # inline mutation of the status item from a foreign thread traps the
+        # process on Cocoa — never fall back to it; the next poll re-posts
+        log.exception("cocoa UI marshal failed — skipping this refresh")
+        return True
 
 
 def _apply_ui_now(icon: pystray.Icon) -> None:
@@ -461,7 +522,7 @@ def wait_health(url: str, timeout: float) -> bool:
 
 
 def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
-    global _preset_id, _panel_token
+    global _preset_id, _panel_token, _server_port
     # (#166) the poll URL is pinned to the one the panel actually BOUND at
     # boot: uvicorn binds at startup and nothing re-binds while it runs, so
     # following a Settings-saved panel.host/port/TLS change to the dead new
@@ -472,6 +533,11 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
     base = panel_url(config)
     last = object()
     fails = 0
+    # menu support data (status row + preset submenu): a throttled
+    # /api/presets read — every 30 s and right after any state change —
+    # never per poll (#106 O6 banned the per-poll extra GET; 1/15th of that)
+    last_presets = 0.0
+    force_presets = False
     while not _stop.is_set():
         # (#146) re-read config.json every poll for the token: a rotation
         # must not leave the tray on the boot token (a stale token made a
@@ -513,6 +579,8 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
                     apply_state(icon, state.get("state") or "stopped",
                                 state.get("error") or "")
                     last = key
+                    force_presets = True  # status row + submenu right away
+                _server_port = state.get("server_port")
                 fails = 0
         except (httpx.HTTPError, ValueError):
             # (#146) silence forever was a lying zombie: after ~20 s of dead
@@ -528,27 +596,70 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
                         f"no answer from {base} for {fails * int(POLL_INTERVAL)} s — "
                         "the panel process may have died; restart llama-monitor "
                         "(host/port/TLS changes in Settings apply on the next launch)")
+        force = force_presets
+        force_presets = False
+        if force or time.monotonic() - last_presets >= 30:
+            last_presets = time.monotonic()
+            _refresh_presets(base)
         _stop.wait(POLL_INTERVAL)
 
 
+def _refresh_presets(base: str) -> None:
+    """Menu support cache: preset id/name/model for the status row and the
+    "start with preset" submenu. Best-effort — a failed read keeps the last
+    good list (the menu stays usable while the panel is briefly unreachable)."""
+    global _presets_cache
+    try:
+        items = _panel_get(base, "/api/presets", 3.0).json().get("presets")
+    except (httpx.HTTPError, ValueError):
+        return
+    if isinstance(items, list):
+        _presets_cache = [
+            {"id": p.get("id") or "", "name": p.get("name") or p.get("id") or "?",
+             "model": p.get("model") or ""}
+            for p in items if isinstance(p, dict) and p.get("id")
+        ]
+
+
+def _active_model() -> str:
+    """Basename of the active/current preset's model, for the status row."""
+    for p in _presets_cache:
+        if p["id"] == _preset_id and p["model"]:
+            return p["model"].replace("\\", "/").rsplit("/", 1)[-1]
+    return ""
+
+
 def _menu_items() -> list:
+    # full parity set (#203): status row (state · model · port), the server
+    # controls, the preset submenu, open panel, update, quit
     state = _state["state"]
+    running = state not in ("stopped", "error")
+    row = _state["label"]
+    model = _active_model()
+    if model:
+        row += f" · {model}"
+    if _server_port:
+        row += f" · :{_server_port}"
     items = [
-        pystray.MenuItem(f"llama-monitor — {_state['label']}", None, enabled=False),
+        pystray.MenuItem(f"llama-monitor — {row}", None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open panel", open_panel, default=True),
     ]
-    if state in ("stopped", "error"):
-        items.append(
-            pystray.MenuItem(
-                "Start server",
-                toggle_server,
-                enabled=bool(_preset_id),
-            )
-        )
+    if running:
+        items.append(pystray.MenuItem("Stop server", stop_server))
+        items.append(pystray.MenuItem("Restart server", restart_server,
+                                      enabled=bool(_preset_id)))
     else:
-        items.append(pystray.MenuItem("Stop server", toggle_server))
+        items.append(pystray.MenuItem("Start server", start_server,
+                                      enabled=bool(_preset_id)))
+    preset_items = [
+        pystray.MenuItem(p["name"], lambda pid=p["id"]: start_with_preset(pid))
+        for p in _presets_cache
+    ] or [pystray.MenuItem("No presets — add one in the panel", None,
+                           enabled=False)]
+    items.append(pystray.MenuItem("Start with preset", pystray.Menu(*preset_items)))
     items.append(pystray.Menu.SEPARATOR)
+    items.append(pystray.MenuItem("Update…", open_update))
     items.append(pystray.MenuItem("Quit", quit_app))
     return items
 
@@ -563,35 +674,70 @@ def open_panel() -> None:
     threading.Thread(target=_open, daemon=True).start()
 
 
-def toggle_server() -> None:
-    def _toggle() -> None:
+def _server_action(path: str, preset_id: str = "", timeout: float = 120.0) -> None:
+    """POST a server-control endpoint off the icon thread.
+
+    #143: the old 10 s cap expired during the server-side cold path
+    (prepare_launch's nvidia-smi probe + the first uncached
+    `llama-server --help` under an AV scan) while the server came up anyway.
+    The web shell gives start 90 s; stop has a 10 s graceful + 5 s
+    force-kill escalation budget server-side. A timeout here does not mean
+    the action failed — the panel is still working on it and poll_loop will
+    reflect the real state."""
+    def _run() -> None:
         base = panel_url(_config_ref)
         try:
-            if _state["state"] in ("stopped", "error"):
-                if not _preset_id:
-                    _notify("No preset selected", "Select an active preset in the panel first.")
-                    return
-                # #143: the old 10 s cap expired during the server-side cold
-                # path (prepare_launch's nvidia-smi probe + the first uncached
-                # `llama-server --help` under an AV scan) while the server
-                # came up anyway. The web shell gives start 90 s; stop has a
-                # 10 s graceful + 5 s force-kill escalation budget server-side.
-                res = _panel_post(
-                    base, "/api/server/start",
-                    json={"args": [], "preset_id": _preset_id},
-                    timeout=120.0,
-                )
-            else:
-                res = _panel_post(base, "/api/server/stop", timeout=30.0)
+            res = _panel_post(base, path,
+                              json={"args": [], "preset_id": preset_id},
+                              timeout=timeout)
             _report_action(res)
         except httpx.HTTPError as exc:
             log.exception("server control failed")
-            # A timeout here does not mean the action failed — the panel is
-            # still working on it and poll_loop will reflect the real state.
             _notify("Action failed",
                     f"{exc} — the action may still be in progress; check the panel")
 
-    threading.Thread(target=_toggle, daemon=True).start()
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def start_server() -> None:
+    if not _preset_id:
+        _notify("No preset selected",
+                "Select an active preset in the panel first.")
+        return
+    _server_action("/api/server/start", _preset_id)
+
+
+def stop_server() -> None:
+    _server_action("/api/server/stop", timeout=30.0)
+
+
+def restart_server() -> None:
+    if not _preset_id:
+        _notify("No preset selected",
+                "Select an active preset in the panel first.")
+        return
+    _server_action("/api/server/restart", _preset_id)
+
+
+def start_with_preset(preset_id: str) -> None:
+    """Submenu action: switch the server to a given preset — restart when
+    one is running (the endpoint re-prepares the launch), start when not."""
+    path = ("/api/server/restart"
+            if _state["state"] not in ("stopped", "error")
+            else "/api/server/start")
+    _server_action(path, preset_id)
+
+
+def open_update() -> None:
+    def _open() -> None:
+        try:
+            webbrowser.open(_panel_browser_url)
+        except Exception:
+            log.exception("failed to open panel in browser")
+        _notify("Updates",
+                "Check Settings → App version & updates in the panel.")
+
+    threading.Thread(target=_open, daemon=True).start()
 
 
 def _report_action(res) -> None:
@@ -631,13 +777,57 @@ def quit_app() -> None:
 
 def acquire_single_instance() -> bool:
     global _mutex
-    kernel32 = ctypes.windll.kernel32
-    _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+    return _acquire_posix_lock()
+
+
+def _acquire_posix_lock() -> bool:
+    """Single instance on macOS/Linux: an flock() on a lock file in the data
+    dir (the win32 mutex has no cross-platform equivalent). The fd is held
+    for the process lifetime; the kernel releases it on clean exit and on
+    crash, so a dead instance never blocks the next launch."""
+    import fcntl
+    global _instance_lock
+    fd = None
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(DATA_DIR / "tray.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        return False
+    _instance_lock = fd
+    return True
 
 
 def _message_box(title: str, text: str) -> None:
-    ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    if os.name == "nt":
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    elif sys.platform == "darwin":
+        _osascript_dialog(title, text)
+    else:
+        log.warning("%s: %s", title, text)
+
+
+def _osascript_dialog(title: str, text: str) -> None:
+    """Detached macOS dialog — osascript ships with every Mac and needs no
+    native imports of its own (the same contract as powershell on Windows)."""
+    import subprocess as _sp
+
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    script = (f'display dialog "{esc(text)}" with title "{esc(title)}" '
+              f'buttons {{"OK"}} default button 1')
+    try:
+        _sp.Popen(["osascript", "-e", script],
+                  stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    except Exception:
+        log.exception("osascript dialog failed")
 
 
 def _restart_app(deferred: bool = False) -> None:
@@ -863,6 +1053,8 @@ def run_tray(restarting: bool = False) -> int:
     # active_preset_id is folded into /api/state (#106 O6: the tray must never
     # GET /api/config) — same read as the poller (#153).
     _preset_id = initial.get("active_preset_id") or ""
+    _server_port = initial.get("server_port")
+    _refresh_presets(url)  # status row + submenu ready before the first open
 
     label, color = STATE_META.get(initial.get("state"), STATE_META["stopped"])
     _state.update(
@@ -915,8 +1107,8 @@ def main() -> int:
     if args.smoke:
         return run_smoke()
 
-    if os.name != "nt":
-        print("The tray launcher is only available on Windows.")
+    if os.name != "nt" and sys.platform != "darwin":
+        print("The tray launcher is only available on Windows and macOS.")
         return 2
 
     return run_tray(restarting=args.restarting)

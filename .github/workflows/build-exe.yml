@@ -147,3 +147,25 @@ jobs:
         with:
           name: llama-monitor
           path: dist/llama-monitor.exe
+
+  build-mac-app:
+    # macOS menu bar app (#203): runs build_mac_app.sh verbatim (the
+    # documented exact commands — the script does smoke + PyInstaller),
+    # artifact only, no commit-back. Gated to workflow_dispatch: macOS
+    # runners cost ~10x linux minutes, so not per push; #90's release work
+    # will attach the artifact to GitHub Releases.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Build .app (script runs the smoke test too)
+        run: ./build_mac_app.sh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llama-monitor-mac
+          path: dist/llama-monitor.app
