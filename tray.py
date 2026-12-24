@@ -360,24 +360,24 @@ def load_mark() -> Image.Image:
     return _mark
 
 
-def _icon_size() -> int:
-    """The mark's rendered size. macOS status items display at their native
-    point size — the 64px tray art would tower over the menu bar, so the
-    mac icon is drawn at menu-bar scale (#203). Windows scales its own tray
-    art, so it keeps the full size."""
-    return 18 if sys.platform == "darwin" else TRAY_SIZE
-
-
 def dot_image(color) -> Image.Image:
     """The mark with a small status dot in the corner, cached per colour."""
-    size = _icon_size()
-    key = (tuple(color), size)
+    size = TRAY_SIZE
+    # macOS: pystray's Cocoa backend resizes the icon to the FULL menu bar
+    # thickness, so full-bleed art towers over the neighbours. Draw the mark
+    # at ~3/4 with transparent padding instead; after pystray's scale the
+    # glyph lands at menu-bar size (#203). Windows keeps full bleed.
+    glyph = int(size * 0.75) if sys.platform == "darwin" else size
+    off = (size - glyph) // 2
+    key = (tuple(color), size, glyph)
     if key in _dot_cache:
         return _dot_cache[key]
-    img = load_mark().resize((size, size), Image.Resampling.LANCZOS).copy()
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    img.paste(load_mark().resize((glyph, glyph), Image.Resampling.LANCZOS),
+              (off, off))
     draw = ImageDraw.Draw(img)
-    r = max(2, size // 8)
-    cx = cy = size - r - 1
+    r = max(2, glyph // 8)
+    cx = cy = off + glyph - r - 1
     draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(0, 0, 0, 255))
     r2 = max(2, r - 2)
     draw.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], fill=(*color, 255))
