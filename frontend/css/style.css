@@ -510,7 +510,7 @@ middle, fact foot (cores/GHz, GB, temp/power). */
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 14px;
+  gap: 16px;
   align-items: stretch;
 }
 
@@ -521,17 +521,19 @@ middle, fact foot (cores/GHz, GB, temp/power). */
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 18px;
+  padding: 24px;
   color: var(--muted);
   font-size: 12.5px;
 }
 
 /* base card (also used by the analytics summary cards — the dashboard
-   sizing below is scoped to the metrics grid, not the generic class) */
-.metric-card { padding: 14px 16px; display: flex; flex-direction: column; }
-#metrics-grid .metric-card { gap: 10px; min-height: 190px; }
+   sizing below is scoped to the metrics grid, not the generic class).
+   Padding comes from .card (p-6, the site's card recipe). */
+.metric-card { display: flex; flex-direction: column; }
+#metrics-grid .metric-card { gap: 16px; min-height: 190px; }
 #metrics-grid .metric-card .card-head { margin-bottom: 0; }
-#metrics-grid .metric-card .card-head h2 { font-size: 17px; }
+/* the site's card title scale: text-xl font-semibold */
+#metrics-grid .metric-card .card-head h2 { font-size: 20px; }
 
 /* graphs mode: on spark cards the canvas covers the whole card
    edge-to-edge; the name/value head and the detail foot overlay it, and
@@ -595,17 +597,19 @@ middle, fact foot (cores/GHz, GB, temp/power). */
 .metric-bar-pct.v-ok { color: var(--ok); }
 .metric-bar-pct.v-warn { color: var(--warn); }
 .metric-bar-pct.v-hot { color: var(--err); }
+/* the site's inner blocks/rows: rounded-lg, border-border, dark bg-input/30 */
 .metric-bar-track {
   height: 30px;
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: 9px;
+  background: rgba(250, 250, 250, 0.09);
+  border: 1px solid var(--border);
+  border-radius: 8px;
   overflow: hidden;
 }
 .metric-bar-fill {
   height: 100%;
   width: 0;
   background: var(--ok);
-  border-radius: 9px;
+  border-radius: 7px;
   transition: width 0.5s ease, background-color 0.5s ease;
 }
 .metric-bar-fill.v-warn { background: var(--warn); }
@@ -708,11 +712,10 @@ middle, fact foot (cores/GHz, GB, temp/power). */
 }
 .infer-stat { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .infer-stat[hidden] { display: none; }
+/* the site's captions: plain sentence-case muted text, no uppercase labels */
 .infer-stat-lbl {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--muted);
 }
 .infer-stat-val {
@@ -731,10 +734,8 @@ middle, fact foot (cores/GHz, GB, temp/power). */
   gap: 10px;
 }
 .ctx-lbl {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-  text-transform: uppercase;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--muted);
 }
 .ctx-nums {
@@ -746,7 +747,8 @@ middle, fact foot (cores/GHz, GB, temp/power). */
 }
 .ctx-track {
   height: 24px;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(250, 250, 250, 0.09);
+  border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
 }
@@ -754,7 +756,7 @@ middle, fact foot (cores/GHz, GB, temp/power). */
   height: 100%;
   width: 0;
   background: rgba(255, 255, 255, 0.28);
-  border-radius: 8px;
+  border-radius: 7px;
   transition: width 0.5s ease, background-color 0.5s ease;
 }
 .ctx-fill.v-warn { background: var(--warn); }
@@ -993,7 +995,7 @@ body.nav-locked { overflow: hidden; }
   .badge { padding: 4px 10px; font-size: 12.5px; gap: 6px; }
   .btn { min-height: 38px; }
   .metric-card { padding: 12px 13px; }
-  #metrics-grid .metric-card .card-head h2 { font-size: 15.5px; }
+  #metrics-grid .metric-card .card-head h2 { font-size: 18px; }
   #metrics-grid .metric-value { font-size: 20px; }
   .infer-gen { font-size: 22px; }
   .metric-bar-track { height: 26px; }
