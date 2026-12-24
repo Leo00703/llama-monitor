@@ -337,9 +337,10 @@ without rebuilding.
   the selector — `lm_drain_` compiles to `lm:drain:` and raises
   `BadPrototypeError` (killing the poller thread); drainer methods use ONE
   trailing underscore (`drain_` → `drain:`); (b) a marshal failure must never
-  fall back to inline mutation on darwin. The menu-bar icon draws at 18px
-  (`_icon_size()`): macOS status items display at native point size, the 64px
-  tray art towers over the menu bar. Single instance on POSIX is `flock()` on
+  fall back to inline mutation on darwin. The menu-bar icon draws the mark at
+  ~3/4 of the canvas with transparent padding: pystray's Cocoa backend
+  resizes whatever it gets to the FULL menu-bar thickness, so full-bleed art
+  towers over the ~16pt neighbours (#203). Single instance on POSIX is `flock()` on
   `<data-dir>/tray.lock` (the win32 mutex is nt-only); dialogs are
   `osascript` instead of powershell/MessageBoxW. The menu parity set reads
   `/api/state` named keys (incl. `server_port`) plus a THROTTLED `/api/presets`
