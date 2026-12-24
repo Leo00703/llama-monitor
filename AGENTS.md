@@ -9,8 +9,9 @@ verified and how.
 
 llama-monitor: a lightweight web control panel for a local `llama-server`
 (llama.cpp) instance. Stack: FastAPI backend + vanilla HTML/CSS/JS frontend
-(**no build step, no frontend dependencies**) + a Windows system-tray launcher
-(`tray.py`). `Implementation Plan.md` is the requirements source of truth.
+(**no build step, no frontend dependencies**) + a system-tray (Windows) /
+menu-bar (macOS) launcher (`tray.py`). `Implementation Plan.md` is the
+requirements source of truth.
 
 ## Development phases
 
@@ -54,8 +55,11 @@ The panel was built in incremental phases (see `Implementation Plan.md`):
   `manifest.webmanifest` + `sw.js` + `icons/icon-*.png` (PWA — network-first
   shell cache, live endpoints never cached; optional panel TLS makes LAN/
   tailscale installs possible, see README)
-- `tray.py` — Windows tray launcher (embeds the panel; `--smoke` headless
-  self-test; `--restarting` internal flag for the update relaunch handoff)
+- `tray.py` — Windows tray / macOS menu-bar launcher (embeds the panel;
+  `--smoke` headless self-test; `--restarting` internal flag for the update
+  relaunch handoff)
+- `build_mac_app.sh` — local PyInstaller build of `dist/llama-monitor.app`
+  (macOS; the CI `build-mac-app` job runs it on demand)
 - `graphify-out/` — graphify knowledge graph of the codebase (committed):
   `graph.json` (query target), `GRAPH_REPORT.md`, `graph.html` (interactive),
   `manifest.json` + `.graphify_labels.json` (incremental updates + curated
@@ -67,7 +71,9 @@ The panel was built in incremental phases (see `Implementation Plan.md`):
 - `build_exe.bat` — local PyInstaller build → `dist\llama-monitor.exe`
 - `llama-monitor.exe` — latest CI-built tray exe, **tracked at the repo root**
   so `git pull` always ships it (refreshed by CI, see Gotchas)
-- `requirements-tray.txt` — tray-only deps (pystray, Pillow, pyinstaller)
+- `requirements-tray.txt` — tray-only deps (pystray, Pillow, pyinstaller;
+  pyobjc-framework-Cocoa with a darwin marker — the windows lock target is
+  unaffected, verified by regenerating)
 - `requirements.lock.txt` — hash-pinned lock of both requirement sets for the
   CI build env (windows/cp312); regenerate after dep changes (see Gotchas)
 - `assets/tray/` — tray mark PNGs + exe icon
@@ -84,8 +90,9 @@ The panel was built in incremental phases (see `Implementation Plan.md`):
 python -m venv .venv
 pip install -r requirements.txt        # + requirements-tray.txt for the tray launcher
 python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000   # run the panel
-python tray.py                         # tray launcher (Windows); --smoke = headless self-test
+python tray.py                         # tray launcher (Windows/macOS); --smoke = self-test
 build_exe.bat                          # build dist\llama-monitor.exe (Windows)
+./build_mac_app.sh                     # build dist/llama-monitor.app (macOS)
 ```
 
 There is **no test framework, linter, or formatter** configured. Verification is
@@ -319,6 +326,26 @@ without rebuilding.
 - **#105 hardening invariants**: (a) `update.py` has TWO locks — `_lock` guards `_cache` only, never held across the git fetch (up to 300 s; holding it pinned a threadpool worker per blocked `/api/update/check`), `_exec_lock` serializes actual checks and waiters re-read the cache under `_lock` once it lands; (b) fire-and-forget asyncio tasks in `process.py`/`backend_update.py`/`main.py` go through each module's `_spawn()` (`_bg_tasks` strong-ref set + `add_done_callback(discard)`) — bare `asyncio.create_task` can be GC'd mid-flight ("Task was destroyed but it is pending", silently killing log capture); the monitor task additionally carries the #167 generation guard: `_run_monitor` returns WITHOUT touching state when `self._proc is not proc` (checked both after the readiness loop and after `await proc.wait()`) — psutil can observe the old pid gone before the monitor's `wait()` resumes, and a Start in that window would otherwise get its `_port`/`_external_pid`/`_preset_id` cleared and be flagged stopped/crashed; (c) `frontend/js/api.js` `parseBody()` resolves JSON for **any** HTTP status (the token gate 401 / request guard 403 return `{ok:false,error}` JSON that callers read) and throws `HTTP <code> … on <path>: <snippet>` only on non-JSON or empty-non-ok bodies — never simplify back to `res.json()` or throw on every non-2xx; (d) `/api/analytics/timeseries` validates `bucket` against `analytics.BUCKETS` (an unknown bucket silently degrades to a blank chart); (e) `_ps_str()` (update.py) escapes the **backtick first**, then `"` and `$` — backtick is PowerShell's escape char, and the escape order keeps the doubling from re-escaping the new `"`/`$` escapes; a repo/exe path containing one would break the update bootstrap script.
 
 - **Stale `_MEI*` startup cleanup is scoped + probe-guarded (#104)**: `_cleanup_stale_mei_dirs()` (tray.py) runs **only after** `acquire_single_instance()` succeeds and removes only folders that are (a) older than 24 h, (b) llama-monitor extractions (`frontend/index.html` + `frontend/js/app.js` — other PyInstaller apps' `_MEI*` are never touched), and (c) provably dead: it probes by **unlinking the folder's `python*.dll`** — Windows refuses to delete a mapped image (renaming the containing folder does NOT fail, so a rename probe cannot work) — a failed unlink means a live process owns the folder: skip it, deleting nothing. The old sweep (any `_MEI*` older than 24h, `rmtree(ignore_errors=True)`, run before the mutex) could gut a >24h-running instance's extraction and any other PyInstaller app's folder. The #34 purpose stands: force-killed bootloader parents leave ~25 MB dirs, still swept — just correctly targeted.
+- **macOS tray: the status item is main-thread-only (#203)**: pystray's Cocoa
+  backend mutates `NSStatusItem` directly and BoardServices asserts its
+  run-loop queue — `icon.icon` / `icon.title` / `icon.update_menu()` from the
+  poller thread TRAPS the process (SIGTRAP + a system "unexpectedly quit"
+  dialog; the win32 `PostMessageW` hop of #142 has no effect there).
+  `apply_state()` therefore marshals onto the main thread through a pyobjc
+  `NSObject` drainer (`performSelectorOnMainThread_`). Two pyobjc traps to
+  remember: (a) EVERY underscore in a Python method name becomes a colon in
+  the selector — `lm_drain_` compiles to `lm:drain:` and raises
+  `BadPrototypeError` (killing the poller thread); drainer methods use ONE
+  trailing underscore (`drain_` → `drain:`); (b) a marshal failure must never
+  fall back to inline mutation on darwin. The menu-bar icon draws at 18px
+  (`_icon_size()`): macOS status items display at native point size, the 64px
+  tray art towers over the menu bar. Single instance on POSIX is `flock()` on
+  `<data-dir>/tray.lock` (the win32 mutex is nt-only); dialogs are
+  `osascript` instead of powershell/MessageBoxW. The menu parity set reads
+  `/api/state` named keys (incl. `server_port`) plus a THROTTLED `/api/presets`
+  cache (30 s / on state change) — the poll contract stays one `/api/state`
+  poll per 2 s. `build_mac_app.sh` mirrors `build_exe.bat` (posix `:` data
+  separators, `--hidden-import pystray._darwin`, `--windowed`).
 
 - **Analytics `mktime` calls pass `tm_isdst=-1` (#102)**: `time.mktime` with `tm_isdst=0` interprets the components as STANDARD time, so every "local midnight" boundary (range_start "day", `_bucket_bounds`/`_bucket_next`, week/month edges) landed at 01:00 through the whole DST period — "today" lost its first hour and day/month charts shifted by an hour. `-1` lets mktime decide from the date itself (and resolves DST-transition days correctly). Windows note kept: far-past (pre-epoch) starts are clamped in `_bucket_sequence` because Windows mktime overflows there.
 

@@ -46,8 +46,9 @@ bar-style usage cards and a live generation with draft acceptance).*
 - **Built-in updaters** — the panel self-updates in one click, and llama.cpp
   builds update from the official releases (variant picker, CUDA runtime DLLs
   included)
-- **Runs your way** — a single-file Windows tray `.exe`, or plain
-  `uvicorn` on Windows / Linux / macOS; installable PWA for phone and tablet
+- **Runs your way** — a single-file Windows tray `.exe` / macOS menu bar
+  app, or plain `uvicorn` on Windows / Linux / macOS; installable PWA for
+  phone and tablet
 
 ## Quick start
 
@@ -90,7 +91,7 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
 - [Configure](#configure)
 - [Run](#run)
   - [Diagnostics](#diagnostics)
-- [Tray launcher (Windows .exe)](#tray-launcher-windows-exe)
+- [Tray launcher (Windows + macOS)](#tray-launcher-windows--macos)
 - [Project layout](#project-layout)
 - [Contributing](#contributing)
 - [Security](#security)
@@ -341,12 +342,15 @@ python tools/parallel-test.py http://127.0.0.1:9931 2
 python tools/parallel-test.py http://127.0.0.1:9931 2 --api-key YOUR_KEY
 ```
 
-## Tray launcher (Windows .exe)
+## Tray launcher (Windows + macOS)
 
-For Windows there is a single-file `.exe` that runs the whole panel in the
-system tray — no console, no browser tab needed for the panel itself. The tray
-icon mirrors the server state (colored status dot + tooltip) and its menu has
-**Open panel**, **Start / Stop server**, and **Quit**. It polls the panel every
+Windows gets a single-file `.exe` and macOS a menu bar app (same `tray.py`,
+pystray's Cocoa backend on darwin) that run the whole panel in the tray /
+menu bar — no console, no browser tab needed for the panel itself. The icon
+mirrors the server state (colored status dot + tooltip) and the menu has
+**Open panel**, **Start / Stop / Restart server**, a **Start with preset**
+submenu (switch the server to any preset), **Update…** and **Quit**. It polls
+the panel every
 2 s and re-reads the saved config each poll, so a rotated **panel token** is
 picked up within seconds (a token-gated panel shows as its own error state
 rather than a false "stopped"); the tray keeps polling the address the panel
@@ -358,7 +362,7 @@ up to 2 min for a cold model load; Stop follows the server's 10 s graceful +
 the same process (uvicorn in a daemon thread) on the configured
 `panel.host:panel.port`, so OpenAI-compatible proxying works exactly as above.
 
-- **Get it** — the fastest way is the latest `llama-monitor.exe` from
+- **Get it (Windows)** — the fastest way is the latest `llama-monitor.exe` from
   [Releases](https://github.com/Leo00703/llama-monitor/releases/latest). It is
   also tracked at the repo root (the latest CI build): `git clone` (or
   `git pull` / the in-app **Update now**) and run it. A fresh build is also
@@ -366,18 +370,23 @@ the same process (uvicorn in a daemon thread) on the configured
   workflow on every push to `main` (or run the workflow manually).
 - **Build locally** — `build_exe.bat` (creates/updates `.venv`, installs deps,
   runs a headless smoke test, then PyInstaller) produces
-  `dist\llama-monitor.exe`.
-- **Run from source** — `python tray.py` (Windows only; `--smoke` runs the
-  headless self-test used by CI — it boots only the panel, so it also works in
-  a venv with just `requirements.txt` installed; pystray/Pillow are tray-only).
+  `dist\llama-monitor.exe`; on macOS `./build_mac_app.sh` produces
+  `dist/llama-monitor.app` (the CI `build-mac-app` job runs the same script
+  on demand and uploads the `.app` as an artifact).
+- **Run from source** — `python tray.py` on Windows **and macOS** (the macOS
+  menu bar backend needs `pip install -r requirements-tray.txt`, which pulls
+  pyobjc-framework-Cocoa on darwin); `--smoke` runs the headless self-test
+  used by CI — it boots only the panel, so it also works in a venv with just
+  `requirements.txt` installed; pystray/Pillow are tray-only.
 
-On macOS and Linux the panel is run from source with
-`python -m uvicorn backend.main:app` (see **Run** above) — there is no tray
-launcher for those platforms.
+On Linux the panel is run from source with `python -m uvicorn
+backend.main:app` (see **Run** above) — there is no tray launcher for that
+platform yet.
 
-A single-instance mutex prevents duplicate panels: re-launching the exe
-while it is already running opens the running instance's dashboard in the
-default browser (if it is still starting up, it waits ~10 s, then says so). A
+A single-instance lock (win32 mutex / flock on POSIX) prevents duplicate
+panels: re-launching while one is already running opens the running instance's
+dashboard in the default browser (if it is still starting up, it waits ~10 s,
+then says so). A
 log is written to `launcher.log` in the data directory.
 
 If the `.exe` fails at startup before the tray icon appears (e.g. an
@@ -424,15 +433,17 @@ frontend/
   js/            app shell (app.js), api/ui/metrics/backend/update helpers, pages/
                  (dashboard, generation, presets, models, analytics, settings)
   fonts/         bundled Geist Mono (woff2)
-tray.py          Windows system-tray launcher (embeds the panel, --smoke self-test,
-                 --restarting handoff for the update relaunch)
+tray.py          Windows tray / macOS menu-bar launcher (embeds the panel,
+                 --smoke self-test, --restarting handoff for the update relaunch)
 graphify-out/    graphify knowledge graph of the codebase (graph.json +
                  GRAPH_REPORT.md + graph.html) — committed so AI agents can
                  query it; refresh with `graphify update .` after code changes
 .pi/agent/skills/ graphify agent skill (project-scoped) — tells agents to
                  query the graph for codebase questions instead of re-reading
 build_exe.bat    local PyInstaller build of dist\llama-monitor.exe
-requirements-tray.txt   extra deps for the tray launcher (pystray, Pillow, pyinstaller)
+build_mac_app.sh local PyInstaller build of dist/llama-monitor.app (macOS)
+requirements-tray.txt   extra deps for the tray launcher (pystray, Pillow,
+                        pyinstaller; pyobjc-framework-Cocoa on macOS)
 requirements.lock.txt   hash-pinned lock (uv, windows/cp312) — the CI build env
                         installs it with --require-hashes
 assets/tray/     tray mark (PNG) + exe icon (ICO)
