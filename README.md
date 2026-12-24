@@ -420,7 +420,7 @@ llama-monitor.exe    latest CI-built tray exe, tracked at the repo root so
 config.example.json  template documenting every config key
 frontend/
   index.html     single-page app (vanilla HTML/CSS/JS, no build step)
-  css/style.css  official llama.cpp dark theme
+  css/style.css  llama.app dark design tokens (issue #20)
   js/            app shell (app.js), api/ui/metrics/backend/update helpers, pages/
                  (dashboard, generation, presets, models, analytics, settings)
   fonts/         bundled Geist Mono (woff2)

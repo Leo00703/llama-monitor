@@ -279,9 +279,13 @@ without rebuilding.
 - **No frontend framework, build step, or dependencies** — vanilla
   HTML/CSS/JS, no bundler, no `package.json`.
 - **No new Python dependencies** without an issue discussion first.
-- **The theme is the official llama.cpp dark design language** — solid
-  `#0d0d0d` background, brand orange `#f65e00`, no gradients, bundled Geist
-  Mono for code/metrics. No Google Fonts or any other CDN, no restyling.
+- **The theme is the llama.app dark design language** (#20, slices 1–4) —
+  the oklch tokens in `style.css :root` are the source of truth (verbatim
+  from the site's CSS bundle): `#0d0d0d` background, flat white/2 cards
+  (rounded-2xl, no blur/shadow), near-white primary buttons, brand orange
+  `#f65e00` as a SPARSE accent only, semantic ok/warn/err/info preserved, no
+  gradients, bundled Geist Mono for code/metrics. No Google Fonts or any
+  other CDN.
 - **Windows is primary; Linux and macOS must keep working** — `nvidia-smi` is
   optional (GPU cards are replaced by a “No GPU detected” note when absent).
 - **Never pin or downgrade PyInstaller** — the onefile relaunch env handling
@@ -298,14 +302,14 @@ without rebuilding.
   cross-platform (Windows primary; Linux **and macOS** must keep working;
   `nvidia-smi` is optional — with no NVIDIA GPU the GPU cards are replaced by
   an explicit "No GPU detected" note, never a silent empty grid).
-- Theme: **official llama.cpp dark design language** — solid `--bg: #0d0d0d`,
-  brand-orange accent `#f65e00` (not #ff6467 — that's the official *error*
-  color), semantics ok `#00bc7d` / warn `#fe9a00` / err `#ff6467` / info
-  `#ad46ff`, cards `rgba(38,38,38,.75)` + backdrop blur, pill buttons, **no
-  gradients** (the `<select>` chevron arrows are the one sanctioned
-  gradient). Font: system sans stack + bundled **Geist Mono**
-  (`frontend/fonts/geist-mono-latin.woff2`, variable 400–600) for logs/code/
-  metrics — do not add a Google Fonts CDN dependency.
+- Theme: **llama.app dark design language** (#20) — the oklch tokens in
+  `style.css :root` are the source of truth: `--bg: #0d0d0d`, flat white/2
+  cards (rounded-2xl, no blur/shadow), near-white `--primary` buttons,
+  orange `--accent` (#f65e00) SPARSE, semantics ok `#00bc7d` / warn
+  `#fe9a00` / err `#ff6467` / info `#ad46ff`, **no gradients** (the `<select>`
+  chevron arrows are the one sanctioned gradient). Font: system sans stack +
+  bundled **Geist Mono** (`frontend/fonts/geist-mono-latin.woff2`, variable
+  400–600) for logs/code/metrics — do not add a Google Fonts CDN dependency.
 - Comments: minimal; add a comment only for a non-obvious "why".
 
 ## Gotchas
@@ -642,7 +646,7 @@ without rebuilding.
   navigations with `cache: "reload"` and subresources with `cache:
   "no-cache"` so the HTTP disk cache can't shadow the network-first path.
   When you change shell files in a way that must invalidate already-cached
-  copies in the field, bump the `CACHE` name in sw.js (currently v4) —
+  copies in the field, bump the `CACHE` name in sw.js (currently v15) —
   activate() wipes older versions.
 - **Self-update = git pull, repo layout is load-bearing**: `update.py` runs
   git in the *repo root* (frozen: exe dir; dev: repo checkout), so updates
