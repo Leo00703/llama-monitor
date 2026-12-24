@@ -410,9 +410,32 @@ main {
 
 details[open] .card-summary { margin-bottom: 8px; }
 
-/* ---------- log terminal ---------- */
+/* ---------- log terminal ----------
 
-.log-card { display: flex; flex-direction: column; min-height: 260px; }
+   the site's terminal card: rounded-2xl border, #111 fill, mono body, and a
+   title bar (three white/15% dots, white/10% bottom divider) carrying the
+   panel's log controls */
+
+.log-card {
+  display: flex; flex-direction: column; min-height: 260px;
+  padding: 0;
+  overflow: hidden;
+  background: #111;
+}
+
+.log-card .card-head {
+  margin-bottom: 0;
+  flex: none;
+  align-items: center;
+  min-height: 39px;
+  padding: 2px 8px 2px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.term-id { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.term-id h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-dots { display: inline-flex; gap: 6px; flex: none; }
+.term-dots span { width: 10px; height: 10px; border-radius: 50%; background: rgba(255, 255, 255, 0.15); }
 
 .log {
   flex: 1;
@@ -422,15 +445,18 @@ details[open] .card-summary { margin-bottom: 8px; }
   max-height: 52vh;
   overflow-y: auto;
   font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 12px;
+  line-height: 24px;   /* the site's terminal: text-xs leading-6 */
   white-space: pre-wrap;
   word-break: break-word;
-  background: rgba(0, 0, 0, 0.42);
+  background: #111;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  color: #c9d1d9;
+  color: #e7e7e7;
 }
+
+/* inside the terminal card the card's own border is the terminal border */
+.log-card .log { border: 0; border-radius: 0; }
 
 .log .panel-line { color: #4de2a8; }
 
@@ -447,11 +473,10 @@ details[open] .card-summary { margin-bottom: 8px; }
   padding: 4px 26px 4px 9px; font-size: 12px;
 }
 
-/* hide/show: only the terminal goes away — the card padding and the head
-   margin stay identical in both states so the title + buttons never move */
+/* hide/show: only the terminal goes away — the title bar stays identical in
+   both states so the controls never move */
 .log-card.collapsed .log { display: none; }
 .log-card.collapsed { min-height: 0; }
-.log-card .card-head { margin-bottom: 8px; }
 
 /* server card: keep the log-card head row on a single line */
 #page-dashboard .card .card-head .row { flex-wrap: nowrap; }
@@ -981,7 +1006,8 @@ body.nav-locked { overflow: hidden; }
   .row input[type="number"] { flex: 1; width: auto; min-width: 0; }
   .chart { height: 170px; }
   .spark { height: 38px; }
-  .log { font-size: 11.5px; max-height: 45vh; }
+  .log { font-size: 11.5px; line-height: 18px; max-height: 45vh; }
+  .log-card .card-head { margin-bottom: 0; }
   .table-wrap { -webkit-overflow-scrolling: touch; }
   .table { min-width: 560px; }
   .model-bar-name { flex-basis: 104px; }
