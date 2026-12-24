@@ -46,7 +46,7 @@
      (--reasoning / -effort / -budget / -budget-message / -format).
      v13 (#197): the preset form gains the LoRA adapter fields
      (--lora / --lora-init-without-apply). */
-const CACHE = "llama-monitor-v14";
+const CACHE = "llama-monitor-v15";
 const SHELL = [
   "/",
   "/css/style.css",

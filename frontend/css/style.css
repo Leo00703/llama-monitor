@@ -386,11 +386,11 @@ main {
   padding: 24px;
 }
 
+/* the site's card title scale: text-xl font-semibold, no tracking */
 .card h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: 20px;
   font-weight: 600;
-  letter-spacing: 0.3px;
 }
 
 .card-head {
@@ -434,6 +434,9 @@ details[open] .card-summary { margin-bottom: 8px; }
 
 .term-id { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .term-id h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the terminal title bar keeps its small title (the .log-card prefix keeps
+   this ahead of the global .card h2 scale at every viewport) */
+.log-card .term-id h2 { font-size: 13px; }
 .term-dots { display: inline-flex; gap: 6px; flex: none; }
 .term-dots span { width: 10px; height: 10px; border-radius: 50%; background: rgba(255, 255, 255, 0.15); }
 
@@ -995,6 +998,8 @@ body.nav-locked { overflow: hidden; }
   .badge { padding: 4px 10px; font-size: 12.5px; gap: 6px; }
   .btn { min-height: 38px; }
   .metric-card { padding: 12px 13px; }
+  .card h2 { font-size: 18px; }
+  .form-head h2 { font-size: 18px; }
   #metrics-grid .metric-card .card-head h2 { font-size: 18px; }
   #metrics-grid .metric-value { font-size: 20px; }
   .infer-gen { font-size: 22px; }
@@ -1095,9 +1100,13 @@ fieldset.fieldset legend {
   margin-bottom: 14px;
 }
 
-.form-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.form-head h2 { margin: 0; font-size: 20px; font-weight: 600; }
 
 .card-actions { margin-top: 14px; }
+
+/* the model-detail title is a filename: let it wrap instead of colliding
+   with the actions row at the 20px card-title scale */
+#md-name { min-width: 0; overflow-wrap: anywhere; }
 
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
@@ -1580,18 +1589,19 @@ code {
 .models-toolbar select { width: auto; min-width: 150px; }
 .models-count { margin-left: auto; }
 
-.models-list { display: flex; flex-direction: column; gap: 10px; }
+.models-list { display: flex; flex-direction: column; gap: 12px; }
 
-/* one card per model, stacked: compact list card (base radius, 2% fill) */
+/* one card per model, stacked: list card at the site's scale — rounded-2xl,
+   roomy padding, base/600 name, muted 13px sub */
 .model-card {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 2px 14px;
+  gap: 2px 16px;
   align-items: center;
-  padding: 12px 14px;
+  padding: 16px 20px;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   cursor: pointer;
 }
 .model-card:hover { background: var(--panel-strong); }
@@ -1605,32 +1615,32 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   flex: none;
-  border-radius: 9px;
+  border-radius: 10px;
   background: #fff;
   color: #fff;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: 0.02em;
   user-select: none;
   overflow: hidden;
 }
 .model-logo .model-icon {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   object-fit: contain;
   display: block;
 }
 
-.model-card-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.model-card-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 
 .model-card-line1 { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 
 .model-name {
   margin: 0;
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
   min-width: 0;
   overflow: hidden;
@@ -1641,7 +1651,7 @@ code {
 .model-card-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .model-card-sub {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
   min-width: 0;
   overflow: hidden;
@@ -1667,25 +1677,25 @@ code {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   grid-template-areas: "logo main actions";
-  gap: 2px 14px;
+  gap: 2px 16px;
   align-items: center;
-  padding: 12px 14px;
+  padding: 16px 20px;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   cursor: pointer;
 }
 .preset-card:hover { background: var(--panel-strong); }
 
 .preset-logo { grid-area: logo; }
 
-.preset-main { grid-area: main; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.preset-main { grid-area: main; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 
 .preset-line1 { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 
 .preset-name {
   margin: 0;
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
   min-width: 0;
   overflow: hidden;
@@ -1696,7 +1706,7 @@ code {
 .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .preset-sub {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
   min-width: 0;
   overflow: hidden;
