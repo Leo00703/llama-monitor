@@ -31,6 +31,10 @@ bar-style usage cards and a live generation with draft acceptance).*
   paste-ready for your shell
 - **Semantic presets** — launch settings translated to real `llama-server`
   flags and validated against the installed build
+- **Router mode** — a preset can point at a directory of models or an INI of
+  model presets (`--models-dir` / `--models-preset`, plus `--models-max`,
+  `--models-memory-margin` and autoload): one `llama-server` then hosts many
+  models and routes each request by its `model` field (#196 phase 1)
 - **Speculative decoding** — MTP, DFlash, DSpark, draft-simple, EAG-3, each
   combinable with any of five ngram fallbacks (no VRAM cost)
 - **Live monitoring** — per-core CPU / RAM / per-GPU cards plus per-slot tok/s
