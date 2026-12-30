@@ -356,6 +356,24 @@ without rebuilding.
 
 - **Downloaded-file ownership in storage = the filename prefix (#101)**: every build/companion zip the panel downloads is named `llama-monitor-<asset>` (`PANEL_DL_PREFIX` + `panel_download_path()` — its partial is that name + `.part`), and `cleanup_partials()` deletes **only** panel-prefixed `.part`/`.zip`/`.tar.gz` files. The old sweep (any `*.part` + the release-name regex) ate browser download partials and hand-downloaded release zips whenever `llama_backend.storage_dir` overlapped a user download folder — storage defaults next to the exe, so that is a real folder the user cares about. Never widen the cleanup back to name-shape matching. Pre-#101 bare leftovers from interrupted panel downloads may linger in storage by design (deleting them is the data-loss bug); never re-add a legacy sweep without prefix-scoping it.
 
+- **Router SSE bridge = supervisor task + idempotent merge (#212, #196 p3)**:
+  `_router_sse_supervisor` (main.py — spawned in the lifespan, cancelled on
+  shutdown) keeps ONE httpx streaming connection to the router server's
+  `/models/sse` while the running server is a router and re-emits every
+  `data: <json>` frame as `{"type": "router.event", "data": ...}` through
+  `manager.broadcast` — loop-thread only (Queue is not thread-safe). The auth
+  header is re-read per connect (#99 rotation); a 404 (build without the
+  endpoint) backs off 60 s, other errors exponentially to 30 s max. The
+  frontend `RouterCard.onEvent` merges `model_status` / `download_progress` /
+  `model_memory` in place (rAF-coalesced render) and refetches the list on the
+  terminal events (`download_finished` / `download_failed`, `model_remove`,
+  `models_reload`) — the 5 s REST poll stays as the reconciliation safety
+  net, so a missed event is never fatal. `unload` always sends `wait=1`
+  (#34351 — the response lands once the model's process has exited, so an
+  immediate Load cannot hit `--models-max`). Delete honours the server's
+  `can_remove` (preset entries never get the button; the server refuses
+  DELETE on them), and `_router_call` flattens the server's
+  `{"error": {code,message,type}}` envelope into a plain `error` string.
 - **Proxy injection is per-endpoint, gated by ONE set (#194)**: `proxy.INJECT_PATHS`
   is the single source for BOTH the injection paths in `_injected` AND the
   analytics `is_generation` / #117 non-object-400 gates in main.py (it imports
