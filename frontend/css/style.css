@@ -1575,6 +1575,11 @@ code {
 .chip-params { border-color: rgba(20, 71, 230, 0.55); background: rgba(20, 71, 230, 0.12); color: #8aa2ff; }
 .chip-quant  { border-color: rgba(0, 188, 125, 0.5);  background: rgba(0, 188, 125, 0.08); color: #4de2a8; }
 
+/* long path read-outs (models root, data dir) must wrap on narrow
+   screens instead of widening main — a path breaks mid-token only
+   when it has to */
+#models-root, #set-datadir { overflow-wrap: anywhere; }
+
 /* ---------- router card (#196 phase 2) ---------- */
 
 .router-models { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
