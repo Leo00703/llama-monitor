@@ -378,8 +378,11 @@ def dot_image(color) -> Image.Image:
     img.paste(load_mark().resize((glyph, glyph), Image.Resampling.LANCZOS),
               (off, off))
     draw = ImageDraw.Draw(img)
-    r = max(2, glyph // 8)
-    cx = cy = off + glyph - r - 1
+    # ring/core sized off the glyph (#215): glyph//8 read as a few px on the
+    # menu bar — glyph//6 keeps the dot legible without eating the mark
+    r = max(3, glyph // 6)
+    cx = off + glyph - r - 1
+    cy = off + glyph - r  # owner: sit a pixel lower than the old ring
     draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(0, 0, 0, 255))
     r2 = max(2, r - 2)
     draw.ellipse([cx - r2, cy - r2, cx + r2, cy + r2], fill=(*color, 255))
