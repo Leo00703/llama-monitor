@@ -6,6 +6,53 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added — router mode (multi-model server, #196)
+- Preset launch settings for router mode: `--models-dir` / `--models-preset`
+  with `--models-max`, `--models-memory-margin` and autoload.
+- The Server card grows a **Router** section: every model with its live
+  status (loaded / loading / sleeping / downloading / incomplete), memory
+  measurements, Load / Unload / Pause / Resume / Delete and a download form
+  for new HF models (`repo:QUANT`). It starts collapsed; one tap unfolds it
+  and the choice is remembered (#213).
+- Statuses and download progress update live from the server's `/models/sse`
+  event stream; the tray status row reads `router · N loaded`.
+
+### Added — macOS tray
+- Menu-bar launcher with the full command parity of the Windows tray, with
+  the mark drawn at menu-bar size (#203).
+
+### Added — preset fields for newer llama.cpp builds
+- Reasoning / thinking controls (`--reasoning`, `-effort`, `-budget`,
+  `-budget-message`, `-format`); MoE offload + expert-cache controls
+  (`--cpu-moe`, `--n-cpu-ffn`, `--moe-cache-*`); `--fit` tuning fields;
+  draft-model resource controls (`--spec-draft-ngl` / `-device` / `-type-k/v`
+  / `-sampling` / `-n-ubatch`); LoRA adapter fields; `--lazy-mode` /
+  load-mode `auto` (n-gram/PLE table offload); the prompt-cache flag family;
+  `--kv-unified-preempt`; `--prompt-hints` / `--chat-input-special`.
+- New spec types `draft-dflash2` and `draft-lilicorr`.
+- Proxy generation injection now also covers `/v1/messages`, `/v1/responses`
+  and the completions aliases; a dashboard button opens the built-in
+  llama.cpp chat UI; new presets default to the model's native context.
+
+### Changed — design
+- The shell, log pane, cards and metrics adopt the llama.app dark design
+  language (flat cards, near-white primaries, sparse orange accent, bundled
+  Geist Mono), and phone layouts got a single-row server head with tighter
+  card padding (#20, #213).
+
+### Fixed
+- The KV cache type select no longer offers `q8_1` / `i8`, which
+  llama-server rejects at startup; the array-shaped `/slots` `next_token`
+  of current builds is accepted.
+- Default server port aligned with upstream (9931); adopted external
+  servers resolve their real port.
+- A stale server monitor can no longer clobber a freshly started server's
+  state; the tray pins its poll URL to the address the panel bound at boot.
+- Long data-dir / models-root path text wraps on narrow screens; dependency
+  bumps (fastapi, uvicorn, pydantic) with the hash-pinned lock regenerated.
+
 ## [0.1.0] - 2026-11-16
 
 First public release and the first version tag. It marks everything the panel
