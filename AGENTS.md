@@ -374,6 +374,13 @@ without rebuilding.
   `can_remove` (preset entries never get the button; the server refuses
   DELETE on them), and `_router_call` flattens the server's
   `{"error": {code,message,type}}` envelope into a plain `error` string.
+- **Router UI = embedded collapsible section, owner decision (#213)**:
+  `#router-section` lives INSIDE `#server-card` as a divider sub-panel — do
+  not split it back out into a standalone Router card. Collapsed by default
+  everywhere; the choice persists in `lm.router.collapsed` (same pattern as
+  `lm.sidebar.collapsed`) and the head keeps rendering the live summary +
+  Reload + Show/Hide while folded. Phones (≤720px): Server-head buttons are
+  icon-only (`.btn-label` hidden, aria/title kept) riding the title line.
 - **Proxy injection is per-endpoint, gated by ONE set (#194)**: `proxy.INJECT_PATHS`
   is the single source for BOTH the injection paths in `_injected` AND the
   analytics `is_generation` / #117 non-object-400 gates in main.py (it imports
