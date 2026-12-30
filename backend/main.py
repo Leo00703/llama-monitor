@@ -301,6 +301,12 @@ class PresetRequest(BaseModel):
     generation: Optional[dict[str, Any]] = None
 
 
+class RouterModelRequest(BaseModel):
+    # POST /api/router/load|unload body — the server-side contract is
+    # {"model": <id>} (#196 phase 2)
+    model: str
+
+
 def _model_from_args(args: list[str]) -> str:
     """Model path from raw launch args (-m/--model), for preset-less starts."""
     for i, a in enumerate(args):
@@ -1440,6 +1446,24 @@ def create_app() -> FastAPI:
     async def health() -> dict:
         return {"ok": True}
 
+    def _router_info(snap: dict) -> dict:
+        """#196 phase 2: the router-mode keys of /api/state. The panel-owned
+        child's launch args are the source of truth; an adopted external
+        server's args are unknown, so fall back to the active preset's
+        launch — the same resolution proxy.get_launch uses for its API key
+        (#99). Named-key addition: the tray reads only what it needs."""
+        if snap["state"] not in ("running", "external"):
+            return {"router": False, "router_autoload": True}
+        args = manager.launch_args
+        if args:
+            return {"router": any(t in ("--models-dir", "--models-preset")
+                                  for t in args),
+                    "router_autoload": "--no-models-autoload" not in args}
+        launch = _launch_for(manager.preset_id or config.active_preset_id) or {}
+        return {"router": bool(str(launch.get("models_dir") or "").strip()
+                               or str(launch.get("models_preset") or "").strip()),
+                "router_autoload": bool(launch.get("models_autoload", True))}
+
     @app.get("/api/state")
     async def state() -> dict:
         # active_preset_id folded in for the tray poller (#106 O6): polling
@@ -1447,8 +1471,10 @@ def create_app() -> FastAPI:
         # traffic. snapshot()'s preset_id is the preset of the CURRENT
         # server — empty while stopped, exactly when the tray menu needs
         # the configured active one.
-        return {**manager.snapshot(),
-                "active_preset_id": config.active_preset_id}
+        snap = manager.snapshot()
+        return {**snap,
+                "active_preset_id": config.active_preset_id,
+                **_router_info(snap)}
 
     @app.post("/api/server/start")
     async def server_start(body: StartRequest) -> dict:
@@ -1494,6 +1520,55 @@ def create_app() -> FastAPI:
             proxy.invalidate_props_cache()
         result.update(response_extra)
         return result
+
+    # ------------------------------------------------------------------
+    # REST: router mode (#196 phase 2) — forwards the server's /models*
+    # management API. Under /api/* the token gate + request guard cover
+    # them; proxy.request injects the server's API key (#99) and skips
+    # generation injection (these paths are not in INJECT_PATHS).
+    # ------------------------------------------------------------------
+
+    async def _router_call(method: str, path: str,
+                           body: Optional[dict[str, Any]] = None,
+                           query: str = "") -> JSONResponse:
+        try:
+            status, _headers, content = await proxy.request(
+                method, path, body, query=query)
+        except ProxyOffline as exc:
+            return JSONResponse({"ok": False,
+                                 "error": f"llama-server offline: {exc}"},
+                                status_code=503)
+        except httpx.HTTPError as exc:
+            return JSONResponse({"ok": False,
+                                 "error": f"llama-server connection error: {exc}"},
+                                status_code=502)
+        if 200 <= status < 300:
+            try:
+                return JSONResponse(json.loads(content or b"null"))
+            except ValueError:
+                return JSONResponse({"ok": False,
+                                     "error": "server answered non-JSON"},
+                                    status_code=502)
+        # a build without the router API answers 404 — the card shows a
+        # "server too old" note instead of a generic error
+        snippet = content[:200].decode("utf-8", "replace").strip()
+        return JSONResponse(
+            {"ok": False, "old_server": status == 404,
+             "error": snippet or f"server answered HTTP {status}"},
+            status_code=status)
+
+    @app.get("/api/router/models")
+    async def router_models(reload: bool = False) -> JSONResponse:
+        return await _router_call("GET", "models",
+                                  query="reload=1" if reload else "")
+
+    @app.post("/api/router/load")
+    async def router_load(body: RouterModelRequest) -> JSONResponse:
+        return await _router_call("POST", "models/load", {"model": body.model})
+
+    @app.post("/api/router/unload")
+    async def router_unload(body: RouterModelRequest) -> JSONResponse:
+        return await _router_call("POST", "models/unload", {"model": body.model})
 
     # ------------------------------------------------------------------
     # REST: config

@@ -296,6 +296,8 @@ _state = {"state": "stopped", "label": "Starting…", "error": ""}
 _preset_id = ""
 _server_port: Optional[int] = None
 _presets_cache: list = []
+_router = False      # the running server is a multi-model router (#196 p2)
+_router_loaded = 0   # …and how many models it has loaded right now
 _mark: Optional[Image.Image] = None
 _dot_cache: dict = {}
 _icon: Optional[pystray.Icon] = None
@@ -522,7 +524,7 @@ def wait_health(url: str, timeout: float) -> bool:
 
 
 def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
-    global _preset_id, _panel_token, _server_port
+    global _preset_id, _panel_token, _server_port, _router, _router_loaded
     # (#166) the poll URL is pinned to the one the panel actually BOUND at
     # boot: uvicorn binds at startup and nothing re-binds while it runs, so
     # following a Settings-saved panel.host/port/TLS change to the dead new
@@ -538,6 +540,9 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
     # never per poll (#106 O6 banned the per-poll extra GET; 1/15th of that)
     last_presets = 0.0
     force_presets = False
+    # same throttle for the router model count (#196 p2): only while the
+    # server is a router, never per poll
+    last_router = 0.0
     while not _stop.is_set():
         # (#146) re-read config.json every poll for the token: a rotation
         # must not leave the tray on the boot token (a stale token made a
@@ -581,6 +586,7 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
                     last = key
                     force_presets = True  # status row + submenu right away
                 _server_port = state.get("server_port")
+                _router = bool(state.get("router"))
                 fails = 0
         except (httpx.HTTPError, ValueError):
             # (#146) silence forever was a lying zombie: after ~20 s of dead
@@ -601,6 +607,9 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
         if force or time.monotonic() - last_presets >= 30:
             last_presets = time.monotonic()
             _refresh_presets(base)
+        if _router and (force or time.monotonic() - last_router >= 30):
+            last_router = time.monotonic()
+            _refresh_router(base)
         _stop.wait(POLL_INTERVAL)
 
 
@@ -621,6 +630,22 @@ def _refresh_presets(base: str) -> None:
         ]
 
 
+def _refresh_router(base: str) -> None:
+    """Loaded-model count for the router status row (#196 p2). Best-effort —
+    a failed read (or a build without the /models API) keeps the last good
+    count, like _refresh_presets."""
+    global _router_loaded
+    try:
+        data = _panel_get(base, "/api/router/models", 3.0).json().get("data")
+    except (httpx.HTTPError, ValueError):
+        return
+    if isinstance(data, list):
+        _router_loaded = sum(
+            1 for m in data
+            if isinstance(m, dict)
+            and (m.get("status") or {}).get("value") == "loaded")
+
+
 def _active_model() -> str:
     """Basename of the active/current preset's model, for the status row."""
     for p in _presets_cache:
@@ -635,7 +660,8 @@ def _menu_items() -> list:
     state = _state["state"]
     running = state not in ("stopped", "error")
     row = _state["label"]
-    model = _active_model()
+    # router mode replaces the model name with the loaded count (#196 p2)
+    model = f"router · {_router_loaded} loaded" if _router else _active_model()
     if model:
         row += f" · {model}"
     if _server_port:

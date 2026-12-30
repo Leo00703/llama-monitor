@@ -141,6 +141,22 @@ setTimeout(function () {
           </div>
         </section>
 
+        <!-- router mode (#196 phase 2): shown only while the running server
+             was launched with --models-dir / --models-preset -->
+        <section class="card hidden" id="router-card">
+          <div class="card-head">
+            <h2>Router</h2>
+            <div class="row">
+              <span id="router-summary" class="muted small"></span>
+              <button id="btn-router-reload" class="btn" type="button"
+                      title="Re-read the model list from the server (picks up files added to the models directory)">Reload list</button>
+            </div>
+          </div>
+          <div id="router-banner"></div>
+          <div id="router-hint" class="running-hint hidden"></div>
+          <div id="router-models" class="router-models"></div>
+        </section>
+
         <section class="metrics-grid mode-graph sk" id="metrics-grid">
           <div class="card metric-card metric-card--spark" id="cpu-card">
             <canvas id="cpu-spark" class="spark spark-bleed"></canvas>

@@ -1575,6 +1575,44 @@ code {
 .chip-params { border-color: rgba(20, 71, 230, 0.55); background: rgba(20, 71, 230, 0.12); color: #8aa2ff; }
 .chip-quant  { border-color: rgba(0, 188, 125, 0.5);  background: rgba(0, 188, 125, 0.08); color: #4de2a8; }
 
+/* ---------- router card (#196 phase 2) ---------- */
+
+.router-models { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+
+.router-note { padding: 4px 2px; font-size: 13px; line-height: 1.5; }
+
+/* one row per model: id (ellipsis) · status chip · memory · action */
+.router-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  gap: 4px 12px;
+  align-items: center;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.router-id {
+  font-size: 13px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.router-mem { white-space: nowrap; }
+
+.router-row .btn { min-height: 30px; padding: 4px 12px; font-size: 12.5px; }
+
+/* phone/tablet: id on its own line, chip + memory + button below */
+@media (max-width: 720px) {
+  .router-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .router-id { grid-column: 1 / -1; }
+  .router-mem { overflow: hidden; text-overflow: ellipsis; }
+  .router-row .btn { justify-self: end; }
+}
+
 /* ---------- models page (card list) ---------- */
 
 /* horizontal filter bar: search + provider + quant on one row */

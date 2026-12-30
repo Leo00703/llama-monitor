@@ -187,6 +187,7 @@ function applyState(state) {
   // (#185) after the #127 malformed-state fixup above, so state.state is
   // always a known label here
   Dashboard.syncServerUI(state);
+  RouterCard.sync(state); // router card follows the running server (#196 p2)
 }
 
 async function refreshState() {
@@ -357,6 +358,7 @@ $("btn-copy-log").addEventListener("click", async () => {
 });
 
 Dashboard.init();
+RouterCard.init();
 Models.init();
 Generation.init();
 Presets.init();

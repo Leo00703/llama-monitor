@@ -338,3 +338,260 @@ const Dashboard = {
 
   lastPreview: null,
 };
+
+/* ---------------------------------------------------------------- */
+/* router card (#196 phase 2): the model list of a RUNNING router
+   server (launched with --models-dir / --models-preset). Data flows
+   through /api/router/* — the panel forwards to the server's /models*
+   API with its key. Polled every 5 s while the card is visible; SSE
+   events + the download UI stay phase 3. */
+
+const ROUTER_POLL_MS = 5000;
+
+const RouterCard = {
+  up: false,
+  router: false,
+  autoload: true,
+  models: null,   // last /api/router/models data array (null = not loaded)
+  note: "",       // error / "server too old" note
+  timer: null,
+  fetching: false,
+  acting: false,
+
+  init() {
+    const btn = document.getElementById("btn-router-reload");
+    if (btn) btn.addEventListener("click", () => this.fetchModels(true));
+  },
+
+  /** Called from applyState (REST + WS) with the latest server state.
+      Like syncServerUI: synthesized calls (setBusy) carry only some keys —
+      undefined must never clobber the cache. */
+  sync(state) {
+    if (state) {
+      if (typeof state.state === "string") {
+        this.up = state.state === "running" || state.state === "external";
+      }
+      if (state.router !== undefined) {
+        this.router = !!state.router;
+        this.autoload = state.router_autoload !== false;
+      }
+    }
+    const card = document.getElementById("router-card");
+    if (!card) return;
+    const show = this.up && this.router;
+    card.classList.toggle("hidden", !show);
+    if (show) {
+      this.ensurePolling();
+      this.render();
+    } else {
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+      // drop the last list: a re-shown card must not flash stale statuses
+      // until its first fresh fetch lands
+      this.models = null;
+      this.note = "";
+    }
+  },
+
+  ensurePolling() {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.fetchModels(), ROUTER_POLL_MS);
+    this.fetchModels();
+  },
+
+  async fetchModels(reload = false) {
+    if (this.fetching) return;
+    this.fetching = true;
+    try {
+      // parseBody resolves JSON for ANY status (#105c): the panel's
+      // error envelopes arrive as values, only transport fails throw
+      const res = await API.get(`/api/router/models${reload ? "?reload=1" : ""}`, 8000);
+      if (res && res.ok === false) {
+        this.models = null;
+        this.note = res.old_server
+          ? "this llama-server build has no /models API — router mode needs a newer build"
+          : `could not read the model list: ${res.error || "server error"}`;
+      } else {
+        this.models = Array.isArray(res && res.data) ? res.data : [];
+        this.note = "";
+      }
+    } catch (e) {
+      this.models = null;
+      this.note = `could not read the model list: ${e}`;
+    } finally {
+      this.fetching = false;
+    }
+    this.render();
+  },
+
+  async act(kind, id, btn) {
+    if (this.acting) return;
+    this.acting = true;
+    btn.disabled = true;
+    try {
+      const res = await API.post(`/api/router/${kind}`, { model: id }, 15000);
+      if (res && res.ok === false) {
+        UI.toast(`${kind} failed: ${res.error || "server error"}`, "err");
+      } else {
+        UI.toast(kind === "load" ? `loading ${id}` : `unloading ${id}`, "ok");
+      }
+      await this.fetchModels(); // fresh statuses right away; the poll keeps them fresh
+    } catch (e) {
+      UI.toast(`${kind} failed: ${e}`, "err");
+    } finally {
+      btn.disabled = false;
+      this.acting = false;
+    }
+  },
+
+  /* ---- rendering (all server-supplied strings go through textContent) ---- */
+
+  render() {
+    const list = document.getElementById("router-models");
+    const summary = document.getElementById("router-summary");
+    const hint = document.getElementById("router-hint");
+    const banner = document.getElementById("router-banner");
+    if (!list) return;
+    // trust note (#196 §3): inform, don't block — the gpu-banner pattern
+    if (banner && !banner.childElementCount) {
+      UI.banner(banner, "warn", [
+        "the server may download models referenced by your preset into the llama.cpp cache (at start, and on first request while autoload is on)",
+      ]);
+    }
+    if (hint) {
+      hint.classList.toggle("hidden", this.autoload);
+      if (!this.autoload) {
+        hint.textContent = "autoload is off — requests won't auto-load models; use Load";
+      }
+    }
+    list.textContent = "";
+    if (this.note) {
+      const div = document.createElement("div");
+      div.className = "router-note muted";
+      div.textContent = this.note;
+      list.appendChild(div);
+      if (summary) summary.textContent = "";
+      return;
+    }
+    if (this.models === null) {
+      const div = document.createElement("div");
+      div.className = "router-note muted";
+      div.textContent = "reading the model list…";
+      list.appendChild(div);
+      if (summary) summary.textContent = "";
+      return;
+    }
+    const loaded = this.models.filter(
+      (m) => m && m.status && m.status.value === "loaded").length;
+    if (summary) {
+      summary.textContent = `${loaded} loaded · ${this.models.length} model${this.models.length === 1 ? "" : "s"}`;
+    }
+    for (const m of this.models) {
+      if (m && typeof m === "object") list.appendChild(this.row(m));
+    }
+  },
+
+  row(m) {
+    const id = String(m.id || m.path || "?");
+    const st = (m.status && m.status.value) || "unloaded";
+    const failed = !!(m.status && m.status.failed);
+    const div = document.createElement("div");
+    div.className = "router-row";
+
+    const name = document.createElement("span");
+    name.className = "router-id mono";
+    name.textContent = id;
+    name.title = m.path ? `${id}\n${m.path}` : id;
+
+    const chip = document.createElement("span");
+    const styles = { loaded: "chip-ok", sleeping: "", loading: "chip-warn",
+                     downloading: "chip-vision", incomplete: "chip-warn",
+                     unloaded: "" };
+    chip.className = `chip ${failed ? "chip-err" : (styles[st] || "")}`.trim();
+    let label = st;
+    if (st === "downloading" && m.status.progress) {
+      // several files can download in parallel: sum the per-file progress
+      let done = 0, total = 0;
+      for (const p of Object.values(m.status.progress)) {
+        done += Number(p.done) || 0;
+        total += Number(p.total) || 0;
+      }
+      if (total > 0) label = `downloading ${Math.round((100 * done) / total)}%`;
+    }
+    if (failed) label += " (failed)";
+    chip.textContent = label;
+
+    const mem = document.createElement("span");
+    mem.className = "router-mem muted small";
+    const memText = this.memText(m);
+    mem.textContent = memText;
+    mem.hidden = !memText;
+    const memTitle = this.memTitle(m);
+    if (memTitle) mem.title = memTitle;
+
+    const btn = document.createElement("button");
+    btn.className = "btn router-btn";
+    btn.type = "button";
+    if (st === "loaded" || st === "sleeping") {
+      btn.textContent = "Unload";
+      btn.addEventListener("click", () => this.act("unload", id, btn));
+    } else if (st === "loading" || st === "downloading") {
+      btn.hidden = true; // mid-flight: nothing to ask for
+    } else {
+      btn.textContent = "Load";
+      btn.addEventListener("click", () => this.act("load", id, btn));
+    }
+
+    div.append(name, chip, mem, btn);
+    return div;
+  },
+
+  /* memory measurements (#196 §4): min/max/effective, sizes in bytes.
+     Sum model+context+compute across devices; the tooltip keeps the
+     per-device detail. */
+  memSum(slot) {
+    if (!slot || !Array.isArray(slot.devices)) return 0;
+    return slot.devices.reduce(
+      (acc, d) => acc + (Number(d.model) || 0) + (Number(d.context) || 0)
+                      + (Number(d.compute) || 0), 0);
+  },
+
+  memText(m) {
+    const mem = m.memory;
+    if (!mem) return "";
+    if (mem.status !== "measured") {
+      return mem.status === "measuring" ? "measuring…" : "";
+    }
+    const fmt = (b) => b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)} GiB`
+                     : b >= 2 ** 20 ? `${Math.round(b / 2 ** 20)} MiB`
+                     : `${b} B`;
+    const min = this.memSum(mem.min);
+    const max = this.memSum(mem.max);
+    const eff = this.memSum(mem.effective);
+    const parts = [];
+    if (min) parts.push(`min ${fmt(min)}`);
+    if (max && max !== min) parts.push(`max ${fmt(max)}`);
+    if (eff) parts.push(`now ${fmt(eff)}`);
+    return parts.join(" · ");
+  },
+
+  memTitle(m) {
+    const mem = m.memory;
+    if (!mem || mem.status !== "measured") return "";
+    const fmt = (b) => b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)} GiB`
+                     : b >= 2 ** 20 ? `${Math.round(b / 2 ** 20)} MiB`
+                     : `${b} B`;
+    const lines = [];
+    for (const key of ["min", "max", "effective"]) {
+      const slot = mem[key];
+      if (!slot || !Array.isArray(slot.devices)) continue;
+      const per = slot.devices
+        .map((d) => `${d.name || d.kind || "?"} ${fmt((Number(d.model) || 0) + (Number(d.context) || 0) + (Number(d.compute) || 0))}`)
+        .join(", ");
+      if (per) lines.push(`${key}${slot.n_ctx ? ` (@ctx ${slot.n_ctx})` : ""}: ${per}`);
+    }
+    return lines.join("\n");
+  },
+};
