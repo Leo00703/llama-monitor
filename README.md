@@ -34,7 +34,11 @@ bar-style usage cards and a live generation with draft acceptance).*
 - **Router mode** — a preset can point at a directory of models or an INI of
   model presets (`--models-dir` / `--models-preset`, plus `--models-max`,
   `--models-memory-margin` and autoload): one `llama-server` then hosts many
-  models and routes each request by its `model` field (#196 phase 1)
+  models and routes each request by its `model` field. While a router server
+  runs, the dashboard grows a **Router card** — every model with its status
+  (loaded / loading / sleeping / downloading), memory measurements and
+  Load/Unload buttons — and the tray status row reads `router · N loaded`
+  (#196)
 - **Speculative decoding** — MTP, DFlash, DSpark, draft-simple, EAG-3, each
   combinable with any of five ngram fallbacks (no VRAM cost)
 - **Live monitoring** — per-core CPU / RAM / per-GPU cards plus per-slot tok/s
