@@ -15,14 +15,15 @@ line.
 
 ![Dashboard](docs/llama-monitor-desktop.png)
 
-*The dashboard — server controls, the active preset, live resource cards
-(CPU / RAM / per-GPU) and an inference card with live tok/s, over the
-streaming server log.*
+*The dashboard — server controls with the Router section unfolded (model
+rows with live status, download form) and live resource cards (CPU / RAM /
+per-GPU) with the inference card below.*
 
 <img src="docs/llama-monitor-mobile.png" width="320" alt="Mobile view">
 
-*The same panel on a phone — fully responsive, installable as a PWA (here:
-bar-style usage cards and a live generation with draft acceptance).*
+*The same panel on a phone — fully responsive, installable as a PWA. The
+Router section stays folded here: one tap unfolds it and the choice is
+remembered.*
 
 ## Features at a glance
 
