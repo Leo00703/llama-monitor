@@ -679,7 +679,13 @@ def _menu_items() -> list:
         items.append(pystray.MenuItem("Start server", start_server,
                                       enabled=bool(_preset_id)))
     preset_items = [
-        pystray.MenuItem(p["name"], lambda pid=p["id"]: start_with_preset(pid))
+        # *args, NOT a default param: pystray sizes the call from
+        # co_argcount, which counts defaulted params — `lambda pid=…` would
+        # be wrapped as action(icon) and the Icon would override the default
+        # (#214). With only *args the 0-arg wrapper wins and the default
+        # binding survives.
+        pystray.MenuItem(p["name"],
+                         lambda *_a, pid=p["id"]: start_with_preset(pid))
         for p in _presets_cache
     ] or [pystray.MenuItem("No presets — add one in the panel", None,
                            enabled=False)]
