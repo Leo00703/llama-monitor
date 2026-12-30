@@ -12,11 +12,11 @@ import shutil
 import socket
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -305,6 +305,14 @@ class RouterModelRequest(BaseModel):
     # POST /api/router/load|unload body — the server-side contract is
     # {"model": <id>} (#196 phase 2)
     model: str
+
+
+class RouterDownloadRequest(BaseModel):
+    # POST /api/router/download body — the server-side contract is
+    # {"model": <id>, "sidecars": [...]}; sidecars omitted = the server's
+    # default (["mmproj"]) (#196 phase 3)
+    model: str
+    sidecars: Optional[list[str]] = None
 
 
 def _model_from_args(args: list[str]) -> str:
@@ -673,6 +681,7 @@ def create_app() -> FastAPI:
         task = _spawn(
             _metrics_loop(collector, manager, power, tracker, live_log, config,
                           store, analytics))
+        sse_task = _spawn(_router_sse_supervisor())
 
         async def _warm_help() -> None:
             # Prime the `llama-server --help` cache off the request path —
@@ -704,6 +713,7 @@ def create_app() -> FastAPI:
         yield
         _updater_stop.set()
         task.cancel()
+        sse_task.cancel()
         await manager.shutdown()
 
     app = FastAPI(title="llama-monitor", version="0.4.0", lifespan=lifespan)
@@ -1549,12 +1559,24 @@ def create_app() -> FastAPI:
                 return JSONResponse({"ok": False,
                                      "error": "server answered non-JSON"},
                                     status_code=502)
-        # a build without the router API answers 404 — the card shows a
-        # "server too old" note instead of a generic error
-        snippet = content[:200].decode("utf-8", "replace").strip()
+        # the server's error bodies are {"error": {"code", "message", "type"}}
+        # — surface the message, not the raw JSON. A build without the
+        # router API answers 404 — the card shows a "server too old" note
+        # instead of a generic error.
+        msg = ""
+        try:
+            err = (json.loads(content or b"null") or {}).get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "")
+            elif isinstance(err, str):
+                msg = err
+        except ValueError:
+            pass
+        if not msg:
+            msg = content[:200].decode("utf-8", "replace").strip()
         return JSONResponse(
             {"ok": False, "old_server": status == 404,
-             "error": snippet or f"server answered HTTP {status}"},
+             "error": msg or f"server answered HTTP {status}"},
             status_code=status)
 
     @app.get("/api/router/models")
@@ -1568,7 +1590,127 @@ def create_app() -> FastAPI:
 
     @app.post("/api/router/unload")
     async def router_unload(body: RouterModelRequest) -> JSONResponse:
-        return await _router_call("POST", "models/unload", {"model": body.model})
+        # wait=1 (#34351, #196 addendum): the response lands once the
+        # model's process has exited — an immediate Load cannot then hit
+        # the --models-max limit
+        return await _router_call("POST", "models/unload",
+                                  {"model": body.model}, query="wait=1")
+
+    @app.post("/api/router/download")
+    async def router_download(body: RouterDownloadRequest) -> JSONResponse:
+        # POST /models starts a NON-BLOCKING download; progress arrives on
+        # the /models/sse bridge below (#196 phase 3). Resume of an
+        # incomplete download = posting the same model again.
+        payload: dict[str, Any] = {"model": body.model}
+        if body.sidecars:
+            payload["sidecars"] = body.sidecars
+        return await _router_call("POST", "models", payload)
+
+    @app.delete("/api/router/models")
+    async def router_model_delete(model: str,
+                                  sidecar: str = "") -> JSONResponse:
+        # DELETE /models?model=... — cache entries only; the server refuses
+        # preset entries (the card hides Delete via the list's can_remove)
+        query = f"model={quote(model)}"
+        if sidecar:
+            query += f"&sidecar={quote(sidecar)}"
+        return await _router_call("DELETE", "models", query=query)
+
+    # ------------------------------------------------------------------
+    # router SSE bridge (#196 phase 3): the server's GET /models/sse is
+    # relayed into the WS plumbing as {"type": "router.event", "data": ...}
+    # while the running server is a router. Frames are "data: <json>\n\n"
+    # (model_status / download_progress / download_finished /
+    # download_failed / model_remove / model_memory / models_reload); the
+    # server replays its last event to each new client, so a reconnect
+    # never misses a transition. The supervisor task owns the connection
+    # lifecycle (connect on router-up, drop on stop, backoff on errors —
+    # a 404 means the build has no /models/sse and the card's "server too
+    # old" note already covers the UI). Auth is read per connect (#99 key
+    # rotation); broadcasts stay on the loop thread (Queue is not
+    # thread-safe).
+    # ------------------------------------------------------------------
+
+    ROUTER_SSE_TICK = 2.0        # supervisor wake-up / retry floor
+    ROUTER_SSE_BACKOFF_MAX = 30.0
+
+    async def _router_sse_supervisor() -> None:
+        reader: Optional[asyncio.Task] = None
+        client: Optional[httpx.AsyncClient] = None
+        resp: Optional[httpx.Response] = None
+        backoff = ROUTER_SSE_TICK
+        try:
+            while True:
+                await asyncio.sleep(ROUTER_SSE_TICK)
+                try:
+                    want = _router_info(manager.snapshot())["router"]
+                    base = proxy.base_url()
+                except Exception:
+                    want, base = False, None
+                if not want:
+                    reader, client, resp = None, None, None
+                    backoff = ROUTER_SSE_TICK
+                    continue
+                if reader is not None and not reader.done():
+                    backoff = ROUTER_SSE_TICK
+                    continue
+                if not base:
+                    continue
+                reader = client = resp = None  # a finished reader leaves nothing to clean
+                try:
+                    client = httpx.AsyncClient(
+                        timeout=httpx.Timeout(None, connect=10.0))
+                    resp = await client.send(
+                        client.build_request(
+                            "GET", f"{base}/models/sse",
+                            headers=proxy.auth_header()),
+                        stream=True)
+                    if resp.status_code != 200:
+                        # 404 = build without the SSE endpoint: back off
+                        # long, the REST list still works
+                        backoff = (60.0 if resp.status_code == 404
+                                   else ROUTER_SSE_BACKOFF_MAX)
+                        await resp.aclose()
+                        client, resp = None, None
+                        continue
+                    reader = _spawn(_router_sse_read(resp, client))
+                    backoff = ROUTER_SSE_TICK
+                except (httpx.HTTPError, OSError):
+                    if resp is not None:
+                        with suppress(Exception):
+                            await resp.aclose()
+                    if client is not None:
+                        await client.aclose()
+                    backoff = min(backoff * 2, ROUTER_SSE_BACKOFF_MAX)
+        finally:
+            if reader is not None:
+                reader.cancel()
+            if resp is not None:
+                with suppress(Exception):
+                    await resp.aclose()
+            if client is not None:
+                await client.aclose()
+
+    @staticmethod
+    async def _router_sse_read(resp: httpx.Response,
+                               client: httpx.AsyncClient) -> None:
+        try:
+            async for line in resp.aiter_lines():
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    payload = json.loads(line[len("data:"):].strip())
+                except ValueError:
+                    continue
+                if isinstance(payload, dict):
+                    manager.broadcast({"type": "router.event",
+                                       "data": payload})
+        except (httpx.HTTPError, asyncio.IncompleteReadError):
+            pass  # the supervisor reconnects on its next tick
+        finally:
+            with suppress(Exception):
+                await client.aclose()
 
     # ------------------------------------------------------------------
     # REST: config

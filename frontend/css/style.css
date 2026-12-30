@@ -1608,7 +1608,15 @@ code {
 
 .router-mem { white-space: nowrap; }
 
+/* action cluster per row: primary verb + Delete (cache entries only) */
+.router-actions { display: flex; gap: 6px; justify-self: end; }
+
 .router-row .btn { min-height: 30px; padding: 4px 12px; font-size: 12.5px; }
+
+/* download form (#196 p3): repo:QUANT input + button, cache note below */
+.router-download { display: flex; gap: 8px; margin-top: 10px; }
+.router-download input[type="text"] { flex: 1; min-width: 0; }
+.router-dl-note { margin-top: 6px; }
 
 /* phone/tablet: id on its own line, chip + memory + button below */
 @media (max-width: 720px) {
@@ -1616,6 +1624,7 @@ code {
   .router-id { grid-column: 1 / -1; }
   .router-mem { overflow: hidden; text-overflow: ellipsis; }
   .router-row .btn { justify-self: end; }
+  .router-actions { justify-self: end; }
 }
 
 /* ---------- models page (card list) ---------- */

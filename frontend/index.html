@@ -155,6 +155,13 @@ setTimeout(function () {
           <div id="router-banner"></div>
           <div id="router-hint" class="running-hint hidden"></div>
           <div id="router-models" class="router-models"></div>
+          <div class="router-download">
+            <input id="router-dl-input" type="text" spellcheck="false"
+                   placeholder="repo/Model-GGUF:QUANT — e.g. ggml-org/gemma-3-1b-it-GGUF:Q4_K_M">
+            <button id="btn-router-download" class="btn" type="button"
+                    title="Start a download on the server (non-blocking — progress shows on the model row)">Download</button>
+          </div>
+          <div class="router-dl-note muted small">downloads land in the llama.cpp cache, never in panel storage</div>
         </section>
 
         <section class="metrics-grid mode-graph sk" id="metrics-grid">

@@ -340,11 +340,12 @@ const Dashboard = {
 };
 
 /* ---------------------------------------------------------------- */
-/* router card (#196 phase 2): the model list of a RUNNING router
+/* router card (#196): the model list of a RUNNING router
    server (launched with --models-dir / --models-preset). Data flows
    through /api/router/* — the panel forwards to the server's /models*
-   API with its key. Polled every 5 s while the card is visible; SSE
-   events + the download UI stay phase 3. */
+   API with its key. Polled every 5 s while the card is visible; the
+   /models/sse bridge (phase 3) pushes live status/download events as
+   router.event WS messages, plus the download + delete actions. */
 
 const ROUTER_POLL_MS = 5000;
 
@@ -357,10 +358,17 @@ const RouterCard = {
   timer: null,
   fetching: false,
   acting: false,
+  _raf: 0,
 
   init() {
     const btn = document.getElementById("btn-router-reload");
     if (btn) btn.addEventListener("click", () => this.fetchModels(true));
+    const dl = document.getElementById("btn-router-download");
+    const dlInput = document.getElementById("router-dl-input");
+    if (dl) dl.addEventListener("click", () => this.downloadFromForm());
+    if (dlInput) dlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); this.downloadFromForm(); }
+    });
   },
 
   /** Called from applyState (REST + WS) with the latest server state.
@@ -446,6 +454,124 @@ const RouterCard = {
     }
   },
 
+  /* download (#196 p3): POST /models is non-blocking — the row's
+     downloading chip + the SSE bridge carry the progress. Resume of an
+     incomplete download is the same post (the server continues from the
+     files already on disk). */
+  async startDownload(id) {
+    if (this.acting || !id) return;
+    this.acting = true;
+    const btn = document.getElementById("btn-router-download");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await API.post("/api/router/download", { model: id }, 15000);
+      if (res && res.ok === false) {
+        UI.toast(`download failed: ${res.error || "server error"}`, "err");
+      } else {
+        UI.toast(`downloading ${id}`, "ok");
+        await this.fetchModels();
+      }
+    } catch (e) {
+      UI.toast(`download failed: ${e}`, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+      this.acting = false;
+    }
+  },
+
+  downloadFromForm() {
+    const input = document.getElementById("router-dl-input");
+    const id = ((input && input.value) || "").trim();
+    if (!id) { if (input) input.focus(); return; }
+    if (input) input.value = "";
+    this.startDownload(id);
+  },
+
+  /* delete (#196 p3): destructive, cache-only by server design — the
+     confirm names the id; preset entries never get the button (the list
+     carries can_remove). Incomplete downloads: delete drops partials. */
+  async remove(id, btn) {
+    if (this.acting) return;
+    const ok = window.confirm(
+      `Delete ${id} from the llama.cpp cache?\n\n` +
+      "Its files are removed from disk — this cannot be undone.");
+    if (!ok) return;
+    this.acting = true;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await API.del(
+        `/api/router/models?model=${encodeURIComponent(id)}`, 15000);
+      if (res && res.ok === false) {
+        UI.toast(`delete failed: ${res.error || "server error"}`, "err");
+      } else {
+        UI.toast(`deleted ${id}`, "ok");
+      }
+      await this.fetchModels();
+    } catch (e) {
+      UI.toast(`delete failed: ${e}`, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+      this.acting = false;
+    }
+  },
+
+  /* SSE bridge event (#196 p3): live status/progress between polls.
+     Unknown event names are ignored on purpose (build drift); the 5 s
+     poll remains the reconciliation safety net. */
+  onEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const id = String(ev.model || "");
+    const data = (ev.data && typeof ev.data === "object") ? ev.data : null;
+    const m = (this.models || []).find(
+      (x) => x && String(x.id || x.path || "?") === id);
+    switch (ev.event) {
+      case "model_status":
+        if (m) {
+          m.status = Object.assign({}, m.status, data || {});
+          this.scheduleRender();
+        } else {
+          this.fetchModels(); // a model we don't know about changed
+        }
+        break;
+      case "download_progress":
+        // several files can download in parallel: the data map replaces
+        // the whole progress object (row() sums it for the chip)
+        if (m) {
+          m.status = Object.assign({}, m.status,
+                                   { value: "downloading", progress: data || {} });
+          this.scheduleRender();
+        }
+        break;
+      case "model_memory":
+        if (m) { m.memory = data || {}; this.scheduleRender(); }
+        break;
+      case "download_finished":
+        this.fetchModels(); // the new model appears in the list
+        break;
+      case "download_failed":
+        if (!data || !data.stopped) UI.toast(`download failed: ${id}`, "err");
+        this.fetchModels(); // paused (stopped) → incomplete; failed → list state
+        break;
+      case "model_remove":
+        this.fetchModels();
+        break;
+      case "models_reload":
+        this.fetchModels();
+        break;
+      default:
+        break;
+    }
+  },
+
+  // events can arrive in bursts (parallel downloads) — coalesce renders
+  scheduleRender() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0;
+      this.render();
+    });
+  },
+
   /* ---- rendering (all server-supplied strings go through textContent) ---- */
 
   render() {
@@ -521,6 +647,7 @@ const RouterCard = {
       if (total > 0) label = `downloading ${Math.round((100 * done) / total)}%`;
     }
     if (failed) label += " (failed)";
+    if (m.evicted) label += " (evicted)"; // unloaded to make room (#196 p3)
     chip.textContent = label;
 
     const mem = document.createElement("span");
@@ -531,20 +658,43 @@ const RouterCard = {
     const memTitle = this.memTitle(m);
     if (memTitle) mem.title = memTitle;
 
-    const btn = document.createElement("button");
-    btn.className = "btn router-btn";
-    btn.type = "button";
+    // one action cell: the primary verb + (cache entries only) Delete.
+    // can_remove is the server's own flag — preset entries are refused
+    // by DELETE /models, so they never get the button.
+    const actions = document.createElement("span");
+    actions.className = "router-actions";
+    const canDelete = m.can_remove !== false &&
+      st !== "loaded" && st !== "sleeping" && st !== "loading";
+    const mkBtn = (text, fn, title) => {
+      const b = document.createElement("button");
+      b.className = "btn router-btn";
+      b.type = "button";
+      b.textContent = text;
+      if (title) b.title = title;
+      b.addEventListener("click", () => fn(b));
+      return b;
+    };
     if (st === "loaded" || st === "sleeping") {
-      btn.textContent = "Unload";
-      btn.addEventListener("click", () => this.act("unload", id, btn));
-    } else if (st === "loading" || st === "downloading") {
-      btn.hidden = true; // mid-flight: nothing to ask for
-    } else {
-      btn.textContent = "Load";
-      btn.addEventListener("click", () => this.act("load", id, btn));
+      actions.appendChild(mkBtn("Unload", (b) => this.act("unload", id, b)));
+    } else if (st === "downloading") {
+      // unload pauses the download: partial files stay, the row turns
+      // "incomplete" and Resume continues from disk
+      actions.appendChild(mkBtn("Pause", (b) => this.act("unload", id, b),
+                                "Pause the download (files kept — Resume continues)"));
+    } else if (st !== "loading") {
+      actions.appendChild(mkBtn(
+        st === "incomplete" ? "Resume" : "Load",
+        st === "incomplete"
+          ? () => this.startDownload(id)
+          : (b) => this.act("load", id, b)));
+    }
+    if (canDelete) {
+      actions.appendChild(mkBtn("Delete", (b) => this.remove(id, b),
+        st === "incomplete" ? "Drop the partial download files"
+                            : "Delete the cached model files"));
     }
 
-    div.append(name, chip, mem, btn);
+    div.append(name, chip, mem, actions);
     return div;
   },
 

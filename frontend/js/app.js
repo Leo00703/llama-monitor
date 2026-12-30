@@ -326,6 +326,8 @@ API.connect("/ws/logs", (event) => {
     if (!$("page-generation").classList.contains("hidden")) Generation.refresh();
   } else if (event.type === "metrics") {
     Metrics.update(event.data);
+  } else if (event.type === "router.event") {
+    RouterCard.onEvent(event.data || {});
   } else if (event.type === "update.available") {
     Update.maybeShow(event.data);
   } else if (event.type === "llama.update.available" ||
