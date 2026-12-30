@@ -35,12 +35,13 @@ bar-style usage cards and a live generation with draft acceptance).*
   model presets (`--models-dir` / `--models-preset`, plus `--models-max`,
   `--models-memory-margin` and autoload): one `llama-server` then hosts many
   models and routes each request by its `model` field. While a router server
-  runs, the dashboard grows a **Router card** — every model with its status
-  (loaded / loading / sleeping / downloading / incomplete), memory
-  measurements, Load / Unload / Pause / Resume / Delete actions and a
+  runs, the Server card grows a collapsible **Router** section — every model
+  with its status (loaded / loading / sleeping / downloading / incomplete),
+  memory measurements, Load / Unload / Pause / Resume / Delete actions and a
   download form for new HF models (`repo:QUANT`); statuses and download
-  progress update live from the server's event stream, and the tray status
-  row reads `router · N loaded` (#196)
+  progress update live from the server's event stream. It starts collapsed —
+  the head keeps the live summary, one click unfolds it (remembered) — and
+  the tray status row reads `router · N loaded` (#196)
 - **Speculative decoding** — MTP, DFlash, DSpark, draft-simple, EAG-3, each
   combinable with any of five ngram fallbacks (no VRAM cost)
 - **Live monitoring** — per-core CPU / RAM / per-GPU cards plus per-slot tok/s
