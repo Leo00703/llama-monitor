@@ -401,6 +401,9 @@ main {
   margin-bottom: 12px;
 }
 
+/* icon + label buttons stay on one line (Server card head, #213) */
+#server-card .card-head .btn { display: inline-flex; align-items: center; gap: 7px; }
+
 .card-summary {
   cursor: pointer;
   font-size: 14px;
@@ -926,19 +929,19 @@ body.nav-locked { overflow: hidden; }
 
 @media (max-width: 900px) {
   main {
-    padding: 12px;
+    padding: 16px;
     gap: 12px;
     padding-bottom: calc(12px + env(safe-area-inset-bottom));
   }
   .page { gap: 12px; }
-  .card { padding: 14px; }
-  .metrics-grid { gap: 10px; }
+  .card { padding: 16px; }
+  .metrics-grid { gap: 12px; }
   .grid2, .grid3 { grid-template-columns: 1fr; }
 
   .topbar {
     flex-wrap: wrap;
     gap: 10px 12px;
-    padding: 10px 12px;
+    padding: 10px 16px;
   }
   .icon-btn { width: 38px; height: 38px; }
   .status-group {
@@ -997,7 +1000,7 @@ body.nav-locked { overflow: hidden; }
   .version-label { display: none; }
   .badge { padding: 4px 10px; font-size: 12.5px; gap: 6px; }
   .btn { min-height: 38px; }
-  .metric-card { padding: 12px 13px; }
+  .metric-card { padding: 18px; }
   .card h2 { font-size: 18px; }
   .form-head h2 { font-size: 18px; }
   #metrics-grid .metric-card .card-head h2 { font-size: 18px; }
@@ -1580,7 +1583,19 @@ code {
    when it has to */
 #models-root, #set-datadir { overflow-wrap: anywhere; }
 
-/* ---------- router card (#196 phase 2) ---------- */
+/* ---------- router section inside the Server card (#196 p2, #213) ---------- */
+
+/* embedded sub-panel: divider under the card's own content; collapsed by
+   default — head + live summary stay, the body folds away */
+.router-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.router-section.collapsed #router-body { display: none; }
+.router-section.collapsed #btn-router-reload { display: none; }
+/* same rhythm as .card-head (12 px gap under the head row, 12 px between
+   its items); the hint's card-side padding would misindent it here */
+.router-section-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.router-section-head h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.router-section-head .btn:first-of-type { margin-left: auto; }
+#router-section .running-hint { padding: 6px 0 0; }
 
 .router-models { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 
@@ -1625,6 +1640,15 @@ code {
   .router-mem { overflow: hidden; text-overflow: ellipsis; }
   .router-row .btn { justify-self: end; }
   .router-actions { justify-self: end; }
+  /* Server card head: the full labels wrap to two lines on phones and eat
+     the vertical space (#213) — icon-only there, labels kept for aria */
+  #server-card .card-head .btn-label { display: none; }
+  #server-card .card-head .btn { padding: 8px 12px; }
+  /* …and ride next to the title instead of taking a second row */
+  #server-card .card-head .row { width: auto; margin-left: auto; }
+  /* tighter server → router rhythm on phones (#213) */
+  .router-section { margin-top: 8px; padding-top: 8px; }
+  .router-section-head { margin-bottom: 8px; }
 }
 
 /* ---------- models page (card list) ---------- */

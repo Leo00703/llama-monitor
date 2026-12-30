@@ -108,15 +108,20 @@ setTimeout(function () {
       <section id="page-dashboard" class="page">
         <div id="launch-banner"></div>
 
-        <section class="card">
+        <section class="card" id="server-card">
           <div class="card-head">
             <h2>Server</h2>
             <div class="row">
               <a id="btn-chat-ui" class="btn hidden" href="#" target="_blank" rel="noopener"
+                 aria-label="Open the built-in llama.cpp chat UI (Llama Chat) in a new tab"
                  title="Open the built-in llama.cpp chat UI (Llama Chat) in a new tab">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>Chat UI
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg><span class="btn-label">Chat UI</span>
               </a>
-              <button id="btn-preview" class="btn" type="button">Preview launch command</button>
+              <button id="btn-preview" class="btn" type="button"
+                      aria-label="Preview launch command"
+                      title="Show the exact llama-server command the panel would launch with">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg><span class="btn-label">Preview launch command</span>
+              </button>
             </div>
           </div>
           <div id="preset-pick" role="button" tabindex="0" aria-expanded="false" aria-controls="preset-pick-list">
@@ -139,29 +144,32 @@ setTimeout(function () {
               </button>
             </div>
           </div>
-        </section>
-
-        <!-- router mode (#196 phase 2): shown only while the running server
-             was launched with --models-dir / --models-preset -->
-        <section class="card hidden" id="router-card">
-          <div class="card-head">
-            <h2>Router</h2>
-            <div class="row">
+          <!-- router mode (#196 p2, #213): embedded in the Server card, shown
+               only while the running server is a router; collapsed by default
+               — the head keeps the live summary, the body unfolds on demand -->
+          <div id="router-section" class="router-section hidden collapsed">
+            <div class="router-section-head">
+              <h3>Router</h3>
               <span id="router-summary" class="muted small"></span>
               <button id="btn-router-reload" class="btn" type="button"
                       title="Re-read the model list from the server (picks up files added to the models directory)">Reload list</button>
+              <button id="btn-router-toggle" class="btn" type="button"
+                      aria-expanded="false"
+                      title="Show or hide the model list and download form">Show</button>
+            </div>
+            <div id="router-body">
+              <div id="router-banner"></div>
+              <div id="router-hint" class="running-hint hidden"></div>
+              <div id="router-models" class="router-models"></div>
+              <div class="router-download">
+                <input id="router-dl-input" type="text" spellcheck="false"
+                       placeholder="repo/Model-GGUF:QUANT — e.g. ggml-org/gemma-3-1b-it-GGUF:Q4_K_M">
+                <button id="btn-router-download" class="btn" type="button"
+                        title="Start a download on the server (non-blocking — progress shows on the model row)">Download</button>
+              </div>
+              <div class="router-dl-note muted small">downloads land in the llama.cpp cache, never in panel storage</div>
             </div>
           </div>
-          <div id="router-banner"></div>
-          <div id="router-hint" class="running-hint hidden"></div>
-          <div id="router-models" class="router-models"></div>
-          <div class="router-download">
-            <input id="router-dl-input" type="text" spellcheck="false"
-                   placeholder="repo/Model-GGUF:QUANT — e.g. ggml-org/gemma-3-1b-it-GGUF:Q4_K_M">
-            <button id="btn-router-download" class="btn" type="button"
-                    title="Start a download on the server (non-blocking — progress shows on the model row)">Download</button>
-          </div>
-          <div class="router-dl-note muted small">downloads land in the llama.cpp cache, never in panel storage</div>
         </section>
 
         <section class="metrics-grid mode-graph sk" id="metrics-grid">

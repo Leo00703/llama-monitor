@@ -340,12 +340,13 @@ const Dashboard = {
 };
 
 /* ---------------------------------------------------------------- */
-/* router card (#196): the model list of a RUNNING router
-   server (launched with --models-dir / --models-preset). Data flows
+/* router section (#196, #213): embedded in the Server card, shown while a
+   RUNNING router server (launched with --models-dir / --models-preset) is
+   up; collapsed by default — the head keeps the live summary. Data flows
    through /api/router/* — the panel forwards to the server's /models*
-   API with its key. Polled every 5 s while the card is visible; the
-   /models/sse bridge (phase 3) pushes live status/download events as
-   router.event WS messages, plus the download + delete actions. */
+   API with its key. Polled every 5 s while shown; the /models/sse bridge
+   (phase 3) pushes live status/download events as router.event WS
+   messages, plus the download + delete actions. */
 
 const ROUTER_POLL_MS = 5000;
 
@@ -369,6 +370,26 @@ const RouterCard = {
     if (dlInput) dlInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); this.downloadFromForm(); }
     });
+    // collapsed by default (#213): the head keeps the live summary (render
+    // keeps running while collapsed), the body unfolds on demand; the
+    // choice persists like lm.sidebar.collapsed
+    const tog = document.getElementById("btn-router-toggle");
+    const card = document.getElementById("router-section");
+    if (tog && card) {
+      let collapsed = true;
+      try { collapsed = localStorage.getItem("lm.router.collapsed") !== "0"; } catch (_) {}
+      const apply = () => {
+        card.classList.toggle("collapsed", collapsed);
+        tog.textContent = collapsed ? "Show" : "Hide";
+        tog.setAttribute("aria-expanded", String(!collapsed));
+      };
+      apply();
+      tog.addEventListener("click", () => {
+        collapsed = !collapsed;
+        try { localStorage.setItem("lm.router.collapsed", collapsed ? "1" : "0"); } catch (_) {}
+        apply();
+      });
+    }
   },
 
   /** Called from applyState (REST + WS) with the latest server state.
@@ -384,7 +405,7 @@ const RouterCard = {
         this.autoload = state.router_autoload !== false;
       }
     }
-    const card = document.getElementById("router-card");
+    const card = document.getElementById("router-section");
     if (!card) return;
     const show = this.up && this.router;
     card.classList.toggle("hidden", !show);
