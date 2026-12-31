@@ -23,7 +23,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
-from starlette._utils import get_route_path
 from pydantic import BaseModel, Field, ValidationError
 
 import httpx
@@ -335,6 +334,11 @@ def _model_from_args(args: list[str]) -> str:
 
 SLOW_REQUEST_SECONDS = 5.0
 MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024
+# Keep credential failures distinct from origin/transport rejections: the
+# frontend uses 1008 to refresh a credential, while other closes reconnect.
+_WS_AUTH_CLOSE_CODE = 1008
+_WS_AUTH_CLOSE_REASON = "panel authentication required"
+_WS_REJECT_CLOSE_CODE = 1001
 # wait between scheduled llama.cpp release checks after a failed one (be_loop)
 BE_CHECK_RETRY_SECONDS = 900.0
 
@@ -383,7 +387,7 @@ class PanelTokenGate:
     async def __call__(self, scope, receive, send) -> None:
         token = (self.get_config().panel.token or "").strip()
         if token and scope["type"] in ("http", "websocket") \
-                and _protected_path(get_route_path(scope)):
+                and _protected_path(_normalized_route_path(scope)):
             if scope["type"] == "websocket":
                 given = (parse_qs(scope.get("query_string", b"").decode("latin-1"))
                          .get("token") or [""])[0].encode("utf-8")
@@ -399,7 +403,9 @@ class PanelTokenGate:
             # has already decoded it back. A mismatch is a clean 401/close.
             if not secrets.compare_digest(given, token.encode("utf-8")):
                 if scope["type"] == "websocket":
-                    await send({"type": "websocket.close", "code": 1008})
+                    await send({"type": "websocket.close",
+                                "code": _WS_AUTH_CLOSE_CODE,
+                                "reason": _WS_AUTH_CLOSE_REASON})
                 else:
                     body = json.dumps(
                         {"ok": False, "error": "panel token required"}).encode()
@@ -431,6 +437,21 @@ def _protected_path(path: str) -> bool:
     """The endpoints both panel guards (token #92, host/origin #93) cover."""
     return ((path.startswith("/api/") and path != "/api/health")
             or path.startswith("/proxy/") or path.startswith("/ws/"))
+
+
+def _normalized_route_path(scope) -> str:
+    """Return the route-relative path, including for a prefixed ASGI root."""
+    path = scope.get("path", "") or ""
+    root_path = scope.get("root_path", "") or ""
+    if root_path and root_path != "/":
+        root = "/" + root_path.strip("/")
+        if root != "/":
+            if path == root:
+                return "/"
+            prefix = root + "/"
+            if path.startswith(prefix):
+                return path[len(root):] or "/"
+    return path or "/"
 
 
 def _split_host_port(value: str) -> tuple[str, Optional[int]]:
@@ -515,7 +536,7 @@ class PanelRequestGuard:
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] in ("http", "websocket") \
-                and _protected_path(get_route_path(scope)):
+                and _protected_path(_normalized_route_path(scope)):
             headers = {k.lower(): v for k, v in scope.get("headers", [])}
             host, host_port = _split_host_port(
                 headers.get(b"host", b"").decode("latin-1"))
@@ -542,7 +563,9 @@ class PanelRequestGuard:
                         reason = "cross-origin request blocked"
             if reason:
                 if scope["type"] == "websocket":
-                    await send({"type": "websocket.close", "code": 1008})
+                    await send({"type": "websocket.close",
+                                "code": _WS_REJECT_CLOSE_CODE,
+                                "reason": reason})
                 else:
                     body = json.dumps({"ok": False, "error": reason}).encode()
                     await send({"type": "http.response.start", "status": 403,
@@ -581,7 +604,9 @@ class PanelTransportGuard:
             # a TLS-terminating reverse proxy remains a supported HTTPS case.
             if not secure and (tls_configured or remote_client):
                 if scope["type"] == "websocket":
-                    await send({"type": "websocket.close", "code": 1008})
+                    await send({"type": "websocket.close",
+                                "code": _WS_REJECT_CLOSE_CODE,
+                                "reason": "HTTPS is required for this panel connection"})
                 else:
                     body = json.dumps({
                         "ok": False,
@@ -609,6 +634,10 @@ def create_app() -> FastAPI:
             "refusing to expose the panel token over plaintext HTTP"
         )
     manager = LlamaServerManager(lambda: config)
+    # Accepted log sockets are tracked directly so credential rotation does
+    # not depend on a queue event surviving a full or stalled listener queue.
+    _log_sockets: dict[WebSocket, tuple[Optional[asyncio.Task], int]] = {}
+    _auth_generation = 0
     store = PresetStore(PRESETS_DIR)
     analytics = AnalyticsStore(DATA_DIR / "analytics.db")
     # the per-request energy window is clamped to 1 day (see _complete_request)
@@ -1201,8 +1230,12 @@ def create_app() -> FastAPI:
 
         state = manager.snapshot()["state"]
         external = state == "external"
-        preset_id = manager.preset_id  # stop() clears it — capture first
-        if state in ("running", "starting", "restarting") and not external:
+        owned_child = manager.owns_child and state in (
+            "starting", "running", "restarting")
+        # stop() clears the live association. Only an owned child may restore
+        # it; an adopted external server must never inherit preset credentials.
+        preset_id = manager.preset_id if owned_child else None
+        if owned_child:
             stop = await manager.stop()
             if not stop.get("ok"):
                 return {"ok": False,
@@ -1232,9 +1265,18 @@ def create_app() -> FastAPI:
             if prepared["ok"]:
                 start = await manager.start(prepared["args"], launch=launch_snapshot)
                 if start.get("ok"):
-                    manager.set_preset_id(preset_id)
                     proxy.invalidate_props_cache()
-                    res["restarted"] = True
+                    if (start.get("state") in ("starting", "running")
+                            and manager.owns_child):
+                        manager.set_preset_id(preset_id)
+                        res["restarted"] = True
+                    else:
+                        res["restarted"] = False
+                        if start.get("state") == "external":
+                            res["external"] = True
+                            res["note"] = (
+                                "the running external server keeps the old build "
+                                "until it is restarted manually")
                 else:
                     res["restarted"] = False
                     res["error"] = (f"config flipped, but restart failed: "
@@ -1865,6 +1907,27 @@ def create_app() -> FastAPI:
                 await client.aclose()
         return clean
 
+    async def _revoke_log_sockets() -> None:
+        """Cancel and close old-authorization sockets, not just queued events."""
+        revoked_generation = _auth_generation
+        sessions = [
+            (ws, task)
+            for ws, (task, generation) in _log_sockets.items()
+            if generation != revoked_generation
+        ]
+        # Interrupt queue waits and blocked sends before awaiting any close;
+        # one stalled socket must not prevent the others from being revoked.
+        for _ws, task in sessions:
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+        for ws, _task in sessions:
+            try:
+                await ws.close(code=_WS_AUTH_CLOSE_CODE,
+                               reason=_WS_AUTH_CLOSE_REASON)
+            except Exception:
+                # A peer may already have disconnected; revoke the others.
+                pass
+
     # ------------------------------------------------------------------
     # REST: config
     # ------------------------------------------------------------------
@@ -1875,6 +1938,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/config")
     async def post_config(body: dict[str, Any]) -> dict:
+        nonlocal _auth_generation
         # Nested settings objects (panel, dashboard, llama_backend) merge
         # key-by-key over the stored values, like the top level does: a
         # client that posts {"panel": {"host", "port"}} — an API script, or a
@@ -1919,9 +1983,11 @@ def create_app() -> FastAPI:
         save_config(config)
         if token_changed:
             # Existing WS handshakes were authorized with the old token.
-            # Wake their queues so ws_logs can close them instead of leaving
-            # a revoked socket streaming logs and metrics indefinitely.
+            # Keep the queue notification as a fallback, but also cancel and
+            # close tracked sockets directly: a full queue can drop this event.
+            _auth_generation += 1
             manager.broadcast({"type": "auth.changed"})
+            await _revoke_log_sockets()
         return {"ok": True, "config": config.model_dump()}
 
     # ------------------------------------------------------------------
@@ -2281,22 +2347,47 @@ def create_app() -> FastAPI:
     @app.websocket("/ws/logs")
     async def ws_logs(ws: WebSocket) -> None:
         token_at_connect = config.panel.token
-        await ws.accept()
+        generation_at_connect = _auth_generation
         queue = manager.subscribe()
+        task = asyncio.current_task()
+        if task is not None:
+            _log_sockets[ws] = (task, generation_at_connect)
+
+        def auth_changed() -> bool:
+            return (generation_at_connect != _auth_generation
+                    or config.panel.token != token_at_connect)
+
         try:
-            if config.panel.token != token_at_connect:
-                await ws.close(code=1008)
+            if auth_changed():
+                await ws.close(code=_WS_AUTH_CLOSE_CODE,
+                               reason=_WS_AUTH_CLOSE_REASON)
                 return
-            await ws.send_json({"type": "init", "lines": manager.log_history()[-WS_INIT_LOG_LIMIT:], "state": manager.snapshot()})
+            await ws.accept()
+            if auth_changed():
+                await ws.close(code=_WS_AUTH_CLOSE_CODE,
+                               reason=_WS_AUTH_CLOSE_REASON)
+                return
+            await ws.send_json({
+                "type": "init",
+                "lines": manager.log_history()[-WS_INIT_LOG_LIMIT:],
+                "state": manager.snapshot(),
+            })
             while True:
                 event = await queue.get()
-                if event.get("type") == "auth.changed" or config.panel.token != token_at_connect:
-                    await ws.close(code=1008)
+                if event.get("type") == "auth.changed" or auth_changed():
+                    await ws.close(code=_WS_AUTH_CLOSE_CODE,
+                                   reason=_WS_AUTH_CLOSE_REASON)
                     break
                 await ws.send_json(event)
         except (WebSocketDisconnect, RuntimeError):
             pass
+        except asyncio.CancelledError:
+            if auth_changed():
+                return
+            raise
         finally:
+            if task is not None and _log_sockets.get(ws, (None, None))[0] is task:
+                _log_sockets.pop(ws, None)
             manager.unsubscribe(queue)
 
     # ------------------------------------------------------------------

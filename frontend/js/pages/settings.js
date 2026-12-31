@@ -19,6 +19,8 @@ function nonNegativeNumber(value) {
 const Settings = {
   llamaBackend: null,
   dashboard: null,
+  _configSeq: 0,
+  _savePending: 0,
 
   init() {
     Browse.init();
@@ -56,8 +58,10 @@ const Settings = {
   },
 
   async load() {
+    const my = ++this._configSeq;
     try {
       const cfg = API.expectObject(await API.get("/api/config"));
+      if (my !== this._configSeq) return;
       document.getElementById("set-exe").value = cfg.llama_server_exe || "";
       document.getElementById("set-root").value = cfg.models_root || "";
       document.getElementById("set-port").value = cfg.default_server_port || 9931;
@@ -104,9 +108,10 @@ const Settings = {
       document.getElementById("be-autodl").checked = this.llamaBackend.auto_download;
       PathHints.validateAll(); // show field validation for the stored values
     } catch (e) {
+      if (my !== this._configSeq) return;
       UI.toast(`failed to load settings: ${e}`, "err");
     }
-    this.refreshUpdateStatus();
+    if (my === this._configSeq) this.refreshUpdateStatus();
   },
 
   async refreshUpdateStatus(force = false, data = undefined) {
@@ -171,19 +176,30 @@ const Settings = {
     });
   },
 
+  syncBrowserToken(token) {
+    try {
+      if (token) localStorage.setItem("lm.panel.token", token);
+      else localStorage.removeItem("lm.panel.token");
+    } catch (_) { /* private mode */ }
+  },
+
   async setUsageStyle(style) {
     if (style !== "graph" && style !== "bar") return;
+    const my = ++this._configSeq;
     this.setSegActive(style); // optimistic — the metrics tick confirms it
     try {
       const res = await API.post("/api/config", { dashboard: { usage_style: style } });
+      if (my !== this._configSeq) return;
       if (!res.ok) {
         UI.toast(res.error || "save failed", "err");
         this.load();
         return;
       }
       if (this.dashboard) this.dashboard.usage_style = style;
+      if (res.config && res.config.panel) this.syncBrowserToken(res.config.panel.token || "");
       UI.toast(style === "bar" ? "Dashboard: bars" : "Dashboard: graphs");
     } catch (e) {
+      if (my !== this._configSeq) return;
       UI.toast(`save failed: ${e}`, "err");
       this.load();
     }
@@ -238,17 +254,19 @@ const Settings = {
       UI.toast("non-loopback panel binding requires a TLS certificate and key", "err");
       return;
     }
+    const my = ++this._configSeq;
+    const saveButton = document.getElementById("btn-save-settings");
+    this._savePending += 1;
+    if (saveButton) saveButton.disabled = true;
     try {
       const res = await API.post("/api/config", body);
+      if (my !== this._configSeq) return;
       if (!res.ok) { UI.toast(res.error || "save failed", "err"); return; }
       if (body.llama_backend) this.llamaBackend = { ...this.llamaBackend, ...body.llama_backend };
       Backend.refresh();
       UI.toast("settings saved");
       // keep this browser's stored token in sync with the saved setting (#92)
-      try {
-        if (body.panel.token) localStorage.setItem("lm.panel.token", body.panel.token);
-        else localStorage.removeItem("lm.panel.token");
-      } catch (_) { /* private mode */ }
+      this.syncBrowserToken(body.panel.token);
       const loopback = UI.isLoopbackHost(body.panel.host);
       if (!loopback && !body.panel.token) {
         UI.toast("panel listens on a non-loopback address without a token — "
@@ -261,7 +279,11 @@ const Settings = {
         inp.value = PathHints.norm(inp.value);
       }
     } catch (e) {
+      if (my !== this._configSeq) return;
       UI.toast(`save failed: ${e}`, "err");
+    } finally {
+      this._savePending -= 1;
+      if (this._savePending === 0 && saveButton) saveButton.disabled = false;
     }
   },
 };

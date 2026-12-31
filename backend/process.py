@@ -21,7 +21,14 @@ from typing import Any, Callable, Optional
 
 import psutil
 
-from .config import loopback_bind, no_window_kwargs, spawn_argv, validate_local_host
+from .config import (
+    local_upstream_host,
+    loopback_bind,
+    no_window_kwargs,
+    parse_nonnegative_int,
+    spawn_argv,
+    validate_local_host,
+)
 from .metrics import run_nvidia_smi
 
 log = logging.getLogger("llama-monitor.process")
@@ -235,24 +242,31 @@ class LlamaServerManager:
             cfg = self._get_config()
             exe = cfg.resolved_exe()
             if not exe:
-                raw = cfg.llama_server_exe.strip()
-                msg = (
-                    f"llama-server executable not found: {raw} (fix llama_server_exe in Settings)"
-                    if raw else "llama-server executable not configured (see Settings)"
-                )
+                raw = cfg.llama_server_exe
+                if raw:
+                    try:
+                        spawn_argv(raw)
+                    except (TypeError, ValueError) as exc:
+                        msg = str(exc)
+                    else:
+                        msg = (
+                            f"llama-server executable not found: {raw} "
+                            "(fix llama_server_exe in Settings)"
+                        )
+                else:
+                    msg = "llama-server executable not configured (see Settings)"
                 self._set_error_state(msg)
                 return {"ok": False, "error": msg}
 
             try:
-                if any(not isinstance(arg, str) for arg in args):
-                    raise ValueError("launch arguments must be strings")
-                if any("\0" in arg for arg in args):
-                    raise ValueError("launch arguments cannot contain NUL")
+                # Validate before logging or probing so control characters
+                # cannot inject a log line or reach a process launcher.
+                command = spawn_argv(exe, *args)
                 port = self._port_from_args(args) or self._get_config().default_server_port
-                host = self._host_from_args(args) or "127.0.0.1"
+                bind_host = self._host_from_args(args) or "127.0.0.1"
+                host = validate_local_host(bind_host)
                 api_key = self._api_key_from_args(args)
-                validate_local_host(host)
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 self._set_error_state(str(exc))
                 return {"ok": False, "error": str(exc)}
             # off the event loop: net_connections is a full-system scan
@@ -279,7 +293,7 @@ class LlamaServerManager:
                     self._external_create_time = create_time
                     self._preset_id = None
                     self._launch_args = []
-                    self._launch_snapshot = None
+                    self._launch_snapshot = self._external_launch_snapshot(pid, port)
                     self._error = f"port {port} is occupied by pid {pid} (not started by this panel)"
                     self._publish_log(
                         f"[panel] external server on port {port} (pid {pid}) — marked "
@@ -301,7 +315,7 @@ class LlamaServerManager:
             log.info("starting: %s", cmd)
             try:
                 self._proc = await asyncio.create_subprocess_exec(
-                    *spawn_argv(exe, *args),
+                    *command,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     limit=LOG_STREAM_LIMIT,  # defensive: _read_output avoids
@@ -313,8 +327,9 @@ class LlamaServerManager:
                 msg = f"failed to start process: {exc}"
                 if getattr(exc, "winerror", None) == 5:
                     msg += (" — Windows refused to run this file: check that "
-                            "llama_server_exe points to a real .exe (or .bat) "
-                            "and that antivirus is not blocking it")
+                            "llama_server_exe points to a real executable "
+                            "(batch files are not supported) and that antivirus "
+                            "is not blocking it")
                 elif sys.platform == "darwin" and getattr(exc, "errno", None) in (1, 13):
                     # macOS refuses execution of files without the execute bit
                     # (EACCES) and of files quarantined by Gatekeeper (browser
@@ -552,6 +567,17 @@ class LlamaServerManager:
 
     @property
     def launch_snapshot(self) -> Optional[dict[str, Any]]:
+        if self._state == ServerState.EXTERNAL:
+            # The active preset is mutable and is not proof of an adopted
+            # server's identity. Never let that fallback supply its API key or
+            # generation defaults to an external upstream.
+            snapshot = self._launch_snapshot or {}
+            return {
+                "host": snapshot.get("host") or "127.0.0.1",
+                "port": snapshot.get("port") or self.current_port(),
+                "api_key": "",
+                "generation": {},
+            }
         return copy.deepcopy(self._launch_snapshot) if self._launch_snapshot is not None else None
 
     @property
@@ -630,6 +656,24 @@ class LlamaServerManager:
         self._publish_log(f"[panel] error: {message}")
         self._publish_state()
 
+    def _external_launch_snapshot(self, pid: int, port: int) -> dict[str, Any]:
+        """Build a credential-free snapshot for an adopted process.
+
+        Only a numeric local bind is copied from the process cmdline. Unknown
+        hostnames fall back to loopback rather than triggering another DNS
+        resolution, and no preset credential or generation state is copied.
+        """
+        host = "127.0.0.1"
+        try:
+            candidate = self._host_from_args(psutil.Process(pid).cmdline())
+            if candidate:
+                numeric = local_upstream_host(candidate, allow_hostnames=False)
+                if numeric is not None:
+                    host = numeric
+        except (psutil.Error, OSError, TypeError, ValueError):
+            pass
+        return {"host": host, "port": port, "api_key": "", "generation": {}}
+
     async def _detect_external(self) -> None:
         """If a server is already running, mark it external instead of erroring.
 
@@ -654,7 +698,7 @@ class LlamaServerManager:
             self._external_create_time = create_time
             self._preset_id = None
             self._launch_args = []
-            self._launch_snapshot = None
+            self._launch_snapshot = self._external_launch_snapshot(pid, port)
             self._error = f"port {port} is occupied by pid {pid} (not started by this panel)"
             self._publish_log(f"[panel] detected external server on port {port} (pid {pid})")
             return
@@ -678,7 +722,7 @@ class LlamaServerManager:
             self._external_create_time = create_time
             self._preset_id = None
             self._launch_args = []
-            self._launch_snapshot = None
+            self._launch_snapshot = self._external_launch_snapshot(pid, port)
             self._error = f"port {port} is occupied by pid {pid} (not started by this panel)"
             self._publish_log(f"[panel] detected external server on port {port} (pid {pid})")
 
@@ -938,10 +982,9 @@ class LlamaServerManager:
         value = _last_flag_value(args, "--port", "-p")
         if value is None:
             return None
-        try:
-            port = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid server port: {value!r}") from exc
+        port = parse_nonnegative_int(value)
+        if port is None:
+            raise ValueError(f"invalid server port: {value!r}")
         if not 1 <= port <= 65535:
             raise ValueError(f"server port out of range: {port}")
         return port
@@ -964,12 +1007,21 @@ class LlamaServerManager:
 
     @staticmethod
     def _probe_hosts(host: str) -> list[str]:
-        """(#112) Loopback + the bound address. Wildcard/loopback binds are
-        already covered by the loopback probe; for a NIC-bound server the
-        bound address is the only thing that can answer."""
+        """Probe loopback plus a validated numeric bound address (#112).
+
+        A hostname is never passed to the socket after a separate DNS
+        validation: resolution and connection would otherwise be vulnerable
+        to a rebinding change between those operations.
+        """
         if loopback_bind(host):
             return ["127.0.0.1"]
-        return ["127.0.0.1", host]
+        try:
+            numeric = validate_local_host(host)
+        except (TypeError, ValueError):
+            return ["127.0.0.1"]
+        if loopback_bind(numeric):
+            return ["127.0.0.1"]
+        return ["127.0.0.1", numeric]
 
     @staticmethod
     def _process_name(pid: int) -> str:
@@ -1005,8 +1057,8 @@ class LlamaServerManager:
             value = _last_flag_value(cmdline, "--port", "-p")
             if value is None:
                 return 9931  # llama.cpp default port since b11521 (#187)
-            port = int(value)
-            return port if 0 <= port <= 65535 else 9931
+            port = parse_nonnegative_int(value)
+            return port if port is not None and 0 <= port <= 65535 else 9931
         except (TypeError, ValueError):
             # This method is also the process-name check. Keep recognizing a
             # llama-server with a malformed command line; the socket-table
@@ -1023,8 +1075,8 @@ class LlamaServerManager:
             value = _last_flag_value(cmdline, "--port", "-p")
             if value is None:
                 return None
-            port = int(value)
-            return port if 0 <= port <= 65535 else None
+            port = parse_nonnegative_int(value)
+            return port if port is not None and 0 <= port <= 65535 else None
         except (psutil.Error, OSError, TypeError, ValueError):
             return None
 
@@ -1117,5 +1169,5 @@ class LlamaServerManager:
                 raise
             lines = [ln for ln in out.decode(errors="replace").splitlines() if ln.strip()]
             return lines[0] if lines else ""
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, ValueError, asyncio.TimeoutError):
             return ""

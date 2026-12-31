@@ -100,8 +100,9 @@ the saved configuration. The tray verifies HTTPS certificates with the system
 CA by default. For a private CA or a self-signed certificate, set
 `LLAMA_MONITOR_TLS_CA` to the PEM CA/certificate bundle before starting the
 tray; this is an explicit trust opt-in, not a disabled verification mode.
-Token-bearing tray requests do not use environment proxies. The browser still
-needs to trust the certificate separately.
+Token-bearing tray requests do not use environment proxies, and non-loopback
+plaintext requests are refused before any credentials are sent. The browser
+still needs to trust the certificate separately.
 
 ## Contents
 
@@ -113,6 +114,7 @@ needs to trust the certificate separately.
 - [Tray launcher (Windows + macOS)](#tray-launcher-windows--macos)
 - [Project layout](#project-layout)
 - [Contributing](#contributing)
+- [Design guidelines](DESIGN_GUIDELINES.md)
 - [Security](#security)
 - [Changelog](#changelog)
 - [License](#license)

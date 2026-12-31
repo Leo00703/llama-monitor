@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import fnmatch
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -38,15 +39,18 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import zipfile
+import zlib
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Optional
 
 import httpx
@@ -848,27 +852,84 @@ async def download_file(asset: dict, dest: Path,
 _TAR_MAX_MEMBERS = 10_000
 _TAR_MAX_EXTRACTED_BYTES = 4 * 1024**3
 _MAX_ARCHIVE_PATH_DEPTH = 128
+_ZIP_MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024
+_MAX_LINK_DEPTH = 128
+_MAX_LINK_RESOLUTION_STEPS = 100_000
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+    + [f"COM{i}" for i in "¹²³⁴⁵⁶⁷⁸⁹"]
+    + [f"LPT{i}" for i in "¹²³⁴⁵⁶⁷⁸⁹"]
+)
 
 
-def _archive_path(name: str, *, link: bool = False) -> PureWindowsPath:
+def _windows_component_is_unsafe(component: str) -> bool:
+    if os.name != "nt":
+        return False
+    if ":" in component:
+        return True
+    # Windows ignores trailing dots/spaces and treats a device name followed
+    # by an extension as the same device.  Be conservative about both forms.
+    base = component.rstrip(" .").split(".", 1)[0].rstrip(" .").upper()
+    return base in _WINDOWS_RESERVED_NAMES
+
+
+def _archive_path(name: str, *, link: bool = False) -> PurePosixPath:
     label = "link target" if link else "member path"
     if not isinstance(name, str) or not name or "\x00" in name:
         raise UpdateError(f"unsafe archive {label} {name!r}: empty or invalid path")
-    # Tar and ZIP both need POSIX and Windows path forms checked on every host.
-    path = PureWindowsPath(name)
-    if len(path.parts) > _MAX_ARCHIVE_PATH_DEPTH:
-        raise UpdateError(f"unsafe archive {label} {name!r}: path is too deep")
-    if name.startswith(("/", "\\")) or path.drive or path.root:
+    # Parse both separator forms ourselves.  PureWindowsPath would split a
+    # harmless POSIX name such as ``a:b`` into a drive and a component.
+    windows = PureWindowsPath(name)
+    if (name.startswith(("/", "\\")) or windows.root
+            or re.match(r"^[A-Za-z]:[/\\]", name)):
         raise UpdateError(f"unsafe archive {label} {name!r}: absolute path")
-    if any(PureWindowsPath(part).drive for part in path.parts):
+    if os.name == "nt" and windows.drive:
         raise UpdateError(
             f"unsafe archive {label} {name!r}: drive-qualified path")
-    if not link and ".." in path.parts:
+    raw_parts = re.split(r"[/\\]", name)
+    for part in raw_parts:
+        if _windows_component_is_unsafe(part):
+            raise UpdateError(
+                f"unsafe archive {label} {name!r}: Windows-reserved or "
+                "colon-containing component")
+    if not link and ".." in raw_parts:
         raise UpdateError(
             f"unsafe archive {label} {name!r}: parent traversal")
+    parts = [part for part in raw_parts if part not in ("", ".")]
+    if len(parts) > _MAX_ARCHIVE_PATH_DEPTH:
+        raise UpdateError(f"unsafe archive {label} {name!r}: path is too deep")
+    if link and not parts:
+        raise UpdateError(
+            f"unsafe archive {label} {name!r}: empty normalized link target")
     # Relative link targets may contain ``..`` when their resolved destination
     # stays inside the extraction root; callers perform that containment check.
-    return path
+    return PurePosixPath(*parts)
+
+
+def _link_target_parts(member: PurePosixPath, target: str, *,
+                       hard: bool = False) -> tuple[list[str], tuple[str, ...]]:
+    """Return raw and lexically resolved parts for an archive link target."""
+    target_path = _archive_path(target, link=True)
+    raw = list(target_path.parts)
+    base = () if hard else member.parent.parts
+    resolved = list(base)
+    for part in raw:
+        if part == "..":
+            if not resolved:
+                raise UpdateError(
+                    f"unsafe archive link target {target!r}: escapes destination")
+            resolved.pop()
+        else:
+            resolved.append(part)
+    if not resolved:
+        raise UpdateError(
+            f"unsafe archive link target {target!r}: empty normalized target")
+    if tuple(resolved) == member.parts:
+        raise UpdateError(
+            f"unsafe archive link target {target!r}: self-referential link")
+    return raw, tuple(resolved)
 
 
 def _is_within(root: Path, target: Path) -> bool:
@@ -915,12 +976,14 @@ def _verify_extracted_tree(root: Path) -> None:
                 path = Path(entry.path)
                 st = entry.stat(follow_symlinks=False)
                 if _is_link_or_reparse(st):
-                    if not stat.S_ISLNK(st.st_mode):
-                        raise UpdateError("extracted reparse point is not supported")
-                    target = Path(os.path.join(
-                        os.fspath(path.parent), os.readlink(path)))
-                    if not _is_within(root, target):
-                        raise UpdateError("extracted symlink escapes destination")
+                    # Windows must never receive a link/reparse output from an
+                    # archive.  On POSIX the target is checked by the bounded
+                    # no-follow resolver below, without following it here.
+                    if os.name == "nt" or not stat.S_ISLNK(st.st_mode):
+                        raise UpdateError(
+                            "extracted link or reparse point is not supported on Windows"
+                            if os.name == "nt" else
+                            "extracted reparse point is not supported")
                     continue
                 if not _is_within(root, path):
                     raise UpdateError("extracted member escapes destination")
@@ -946,6 +1009,10 @@ def _verify_extracted_tree(root: Path) -> None:
                     raise UpdateError("unsupported extracted file type")
 
     visit(root)
+    # Resolve links only after the no-follow walk has bounded the tree.  The
+    # same root is used for both views so self and nested cycles are rejected
+    # before the staging tree is merged anywhere.
+    _validate_merge_links(root, root)
 
 
 def _merge_entry(src: Path, dst: Path, *, apply: bool = True,
@@ -958,6 +1025,10 @@ def _merge_entry(src: Path, dst: Path, *, apply: bool = True,
         dst_st = dst.lstat()
     except FileNotFoundError:
         dst_st = None
+    if os.name == "nt" and (
+            _is_link_or_reparse(src_st)
+            or (dst_st is not None and _is_link_or_reparse(dst_st))):
+        raise UpdateError("refusing to merge a link or reparse point on Windows")
     if stat.S_ISDIR(src_st.st_mode):
         if dst_st is None:
             if apply:
@@ -983,12 +1054,17 @@ def _merge_entry(src: Path, dst: Path, *, apply: bool = True,
 def _validate_merge_links(staging: Path, dest: Path) -> None:
     """Resolve archive symlinks in the final, merged destination tree.
 
-    A link can look contained in the fresh staging tree but still escape when
-    its target names a symlink that already exists in ``dest``.  Resolve the
-    link through a no-follow view of both trees before changing either one.
+    Every lookup is component-by-component with ``lstat``.  A symlink is
+    expanded as a graph edge, never followed by a filesystem walk, so cycles,
+    escaping targets, and exponential nested-target expansion all fail closed.
     """
     links: list[tuple[tuple[str, ...], str]] = []
-    step_budget = [10_000]
+    step_budget = [_MAX_LINK_RESOLUTION_STEPS]
+
+    def spend() -> None:
+        step_budget[0] -= 1
+        if step_budget[0] < 0:
+            raise UpdateError("link target resolution is too complex")
 
     def collect(directory: Path, prefix: tuple[str, ...] = (),
                 depth: int = 0) -> None:
@@ -999,15 +1075,24 @@ def _validate_merge_links(staging: Path, dest: Path) -> None:
                 st = entry.stat(follow_symlinks=False)
                 parts = prefix + (entry.name,)
                 if _is_link_or_reparse(st):
-                    if not stat.S_ISLNK(st.st_mode):
-                        raise UpdateError("extracted reparse point is not supported")
-                    links.append((parts, os.readlink(entry.path)))
+                    if os.name == "nt" or not stat.S_ISLNK(st.st_mode):
+                        raise UpdateError(
+                            "extracted link or reparse point is not supported on Windows"
+                            if os.name == "nt" else
+                            "extracted reparse point is not supported")
+                    try:
+                        target = os.readlink(entry.path)
+                    except OSError as exc:
+                        raise UpdateError("archive link is unavailable") from exc
+                    links.append((parts, target))
                 elif stat.S_ISDIR(st.st_mode):
                     collect(Path(entry.path), parts, depth + 1)
 
     def lstat_at(root: Path, parts: tuple[str, ...]):
-        # Never ask lstat() to walk through a link: doing so would make the
-        # validation itself follow an untrusted destination symlink.
+        # Check each ancestor before asking for the next one.  Thus no
+        # lstat() call can accidentally walk through an untrusted link.
+        if not parts:
+            return root.lstat()
         current = root
         for index, part in enumerate(parts):
             current = current / part
@@ -1025,8 +1110,11 @@ def _validate_merge_links(staging: Path, dest: Path) -> None:
 
     def node_at(root: Path, parts: tuple[str, ...], st):
         if _is_link_or_reparse(st):
-            if not stat.S_ISLNK(st.st_mode):
-                raise UpdateError("destination reparse point is not supported")
+            if os.name == "nt" or not stat.S_ISLNK(st.st_mode):
+                raise UpdateError(
+                    "destination link or reparse point is not supported on Windows"
+                    if os.name == "nt" else
+                    "destination reparse point is not supported")
             try:
                 return "symlink", os.readlink(root.joinpath(*parts))
             except OSError as exc:
@@ -1038,6 +1126,8 @@ def _validate_merge_links(staging: Path, dest: Path) -> None:
         return "other", ""
 
     def final_node(parts: tuple[str, ...]):
+        if not parts:
+            return "dir", ""
         src_st = lstat_at(staging, parts)
         dst_st = lstat_at(dest, parts)
         if src_st is None:
@@ -1057,29 +1147,41 @@ def _validate_merge_links(staging: Path, dest: Path) -> None:
         return node_at(staging, parts, src_st)
 
     def target_parts(target: str) -> list[str]:
-        if not isinstance(target, str) or not target or "\x00" in target:
-            raise UpdateError("unsafe archive or destination link target")
-        pure = PureWindowsPath(target)
-        if target.startswith(("/", "\\")) or pure.drive or pure.root:
-            raise UpdateError("unsafe link target: absolute path")
-        parts = [part for part in re.split(r"[/\\]", target)
-                 if part not in ("", ".")]
-        if any(PureWindowsPath(part).drive for part in parts):
-            raise UpdateError("unsafe link target: drive-qualified path")
-        return parts
+        path = _archive_path(target, link=True)
+        if not path.parts:
+            raise UpdateError("unsafe link target: empty normalized target")
+        return list(path.parts)
 
-    def resolve(parts: list[str],
-                active: frozenset[tuple[str, ...]] = frozenset()) -> tuple[str, ...]:
-        pending = list(parts)
-        resolved: list[str] = []
-        while pending:
-            step_budget[0] -= 1
-            if step_budget[0] < 0:
-                raise UpdateError("link target resolution is too complex")
-            part = pending.pop(0)
+    def check_target(link_parts: tuple[str, ...], raw: list[str]) -> None:
+        resolved = list(link_parts[:-1])
+        for part in raw:
             if part == "..":
                 if not resolved:
                     raise UpdateError("link target escapes destination")
+                resolved.pop()
+            else:
+                resolved.append(part)
+        if not resolved:
+            raise UpdateError("link target has an empty normalized destination")
+        if tuple(resolved) == link_parts:
+            raise UpdateError("link target is self-referential")
+
+    def resolve(parts: list[str],
+                active: frozenset[tuple[str, ...]] = frozenset()) -> tuple[str, ...]:
+        spend()
+        pending = deque(parts)
+        resolved: list[str] = []
+        while pending:
+            spend()
+            part = pending.popleft()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not resolved:
+                    raise UpdateError("link target escapes destination")
+                current = final_node(tuple(resolved))
+                if current is not None and current[0] != "dir":
+                    raise UpdateError("link target traverses a non-directory")
                 resolved.pop()
                 continue
             resolved.append(part)
@@ -1091,15 +1193,23 @@ def _validate_merge_links(staging: Path, dest: Path) -> None:
                 continue
             kind, target = node
             if kind == "symlink":
-                if prefix in active or len(active) >= 128:
-                    raise UpdateError("link target contains a symlink cycle or is too deep")
-                # Resolve the target as a separate path with this link active.
-                # Once it returns, the link is no longer active for the
-                # remaining components, so finite repeated links are allowed.
+                if prefix in active or len(active) >= _MAX_LINK_DEPTH:
+                    raise UpdateError(
+                        "link target contains a symlink cycle or is too deep")
+                raw = target_parts(target)
+                check_target(prefix, raw)
                 target_path = resolve(
-                    list(prefix[:-1]) + target_parts(target), active | {prefix})
+                    list(prefix[:-1]) + raw, active | {prefix})
+                if not target_path:
+                    raise UpdateError("link target has an empty normalized destination")
                 resolved = list(target_path)
+                if pending:
+                    current = final_node(tuple(resolved))
+                    if current is not None and current[0] != "dir":
+                        raise UpdateError("link target traverses a non-directory")
                 continue
+            if kind == "other":
+                raise UpdateError("link target has an unsupported file type")
             if kind != "dir" and pending:
                 raise UpdateError("link target traverses a non-directory")
         return tuple(resolved)
@@ -1107,11 +1217,12 @@ def _validate_merge_links(staging: Path, dest: Path) -> None:
     staging = _require_directory(staging)
     dest = _require_directory(dest)
     collect(staging)
-    # Bound total work as well as recursion depth: nested targets can otherwise
-    # expand exponentially even when no individual cycle is present.
-    step_budget[0] = max(10_000, len(links) * 100)
+    # A shared budget bounds total work as well as recursion depth: nested
+    # targets cannot expand exponentially even when no individual cycle exists.
     for parts, target in links:
-        resolve(list(parts[:-1]) + target_parts(target))
+        raw = target_parts(target)
+        check_target(parts, raw)
+        resolve(list(parts[:-1]) + raw)
 
 
 def _merge_staging(staging: Path, dest: Path) -> None:
@@ -1128,7 +1239,7 @@ def _merge_staging(staging: Path, dest: Path) -> None:
     staging.rmdir()
 
 
-def _tar_path(name: str, member: tarfile.TarInfo, *, link: bool = False) -> PureWindowsPath:
+def _tar_path(name: str, member: tarfile.TarInfo, *, link: bool = False) -> PurePosixPath:
     # Kept as a small compatibility wrapper for the earlier tar-only helper.
     return _archive_path(name, link=link)
 
@@ -1156,16 +1267,15 @@ def _validate_tar_member(member: tarfile.TarInfo, dest: Path) -> None:
         raise UpdateError(f"unsafe tar member {member.name!r}: invalid path")
     if isinstance(member.size, bool) or not isinstance(member.size, int) or member.size < 0:
         raise UpdateError(f"unsafe tar member {member.name!r}: invalid size")
+    if member.issym() and os.name == "nt":
+        raise UpdateError("tar symlink members are not supported on Windows")
     if member.issym() or member.islnk():
-        target = _tar_path(member.linkname, member, link=True)
-        if not target.parts and not member.issym():
-            raise UpdateError(f"unsafe tar link target {member.linkname!r}: invalid path")
-        if member.issym():
-            target_path = dest.joinpath(*path.parent.parts, *target.parts)
-        else:
-            # Tar hard-link targets are archive-root relative, unlike symlink
-            # targets, which are relative to the link's parent directory.
-            target_path = dest.joinpath(*target.parts)
+        # Tar hard-link targets are archive-root relative, unlike symlink
+        # targets, which are relative to the link's parent directory.  Resolve
+        # lexically here; the no-follow resolver checks the actual tree later.
+        _, resolved = _link_target_parts(
+            path, member.linkname, hard=member.islnk())
+        target_path = dest.joinpath(*resolved)
         if not _is_within(dest, target_path):
             raise UpdateError(f"unsafe tar link target {member.linkname!r}: escapes destination")
     # When the standard filter is available, run it before writing anything as
@@ -1209,6 +1319,197 @@ def _tar_members(t: tarfile.TarFile, dest: Path) -> list[tarfile.TarInfo]:
                 raise UpdateError(
                     f"TAR member {key!r} traverses a non-directory archive member")
     return members
+
+
+_ZIP_EOCD_SIGNATURE = b"PK\x05\x06"
+_ZIP_CENTRAL_SIGNATURE = b"PK\x01\x02"
+_ZIP64_EOCD_SIGNATURE = b"PK\x06\x06"
+_ZIP64_LOCATOR_SIGNATURE = b"PK\x06\x07"
+_ZIP_EOCD_SIZE = 22
+_ZIP_CENTRAL_HEADER_SIZE = 46
+_ZIP64_EOCD_SIZE = 56
+_ZIP64_LOCATOR_SIZE = 20
+_DECODE_EXTRA_WITH_CRC = (
+    "filename_crc" in inspect.signature(zipfile.ZipInfo._decodeExtra).parameters
+)
+
+
+def _zip_read_exact(fp, size: int, offset: int) -> bytes:
+    fp.seek(offset)
+    data = fp.read(size)
+    if len(data) != size:
+        raise UpdateError("truncated ZIP central directory")
+    return data
+
+
+def _zip_directory_metadata(fp) -> dict[str, Any]:
+    """Read EOCD/ZIP64 bounds and scan records without allocating entries."""
+    fp.seek(0, os.SEEK_END)
+    file_size = fp.tell()
+    tail_size = min(file_size, _ZIP_EOCD_SIZE + 65_535)
+    tail_start = file_size - tail_size
+    fp.seek(tail_start)
+    tail = fp.read(tail_size)
+    index = tail.rfind(_ZIP_EOCD_SIGNATURE)
+    fields = None
+    while index >= 0:
+        if index + _ZIP_EOCD_SIZE <= len(tail):
+            candidate = struct.unpack_from("<4s4H2LH", tail, index)
+            if index + _ZIP_EOCD_SIZE + candidate[7] == len(tail):
+                fields = candidate
+                break
+        index = tail.rfind(_ZIP_EOCD_SIGNATURE, 0, index)
+    if fields is None:
+        raise UpdateError("invalid ZIP end of central directory")
+    eocd_pos = tail_start + index
+    comment = tail[index + _ZIP_EOCD_SIZE:index + _ZIP_EOCD_SIZE + fields[7]]
+
+    (_, disk, cd_disk, entries_disk, entries_total,
+     cd_size, cd_offset, _) = fields
+    standard_entries_disk, standard_entries_total = entries_disk, entries_total
+    zip64 = False
+    central_end = eocd_pos
+    locator_pos = eocd_pos - _ZIP64_LOCATOR_SIZE
+    if locator_pos >= 0:
+        locator = _zip_read_exact(fp, _ZIP64_LOCATOR_SIZE, locator_pos)
+        if locator[:4] == _ZIP64_LOCATOR_SIGNATURE:
+            zip64 = True
+            _, locator_disk, _, disks = struct.unpack("<4sIQI", locator)
+            if locator_disk != 0 or disks != 1:
+                raise UpdateError("multi-disk ZIP archives are not supported")
+            zip64_pos = locator_pos - _ZIP64_EOCD_SIZE
+            if zip64_pos < 0:
+                raise UpdateError("truncated ZIP64 end record")
+            record = _zip_read_exact(fp, _ZIP64_EOCD_SIZE, zip64_pos)
+            if record[:4] != _ZIP64_EOCD_SIGNATURE:
+                raise UpdateError("invalid ZIP64 end record")
+            (signature, record_size, _, _, record_disk, record_cd_disk,
+             records_disk, records_total, zip64_cd_size,
+             zip64_cd_offset) = struct.unpack("<4sQ2H2I4Q", record)
+            if signature != _ZIP64_EOCD_SIGNATURE or record_size != 44:
+                raise UpdateError("unsupported ZIP64 end record")
+            if record_disk != 0 or record_cd_disk != 0 or records_disk != records_total:
+                raise UpdateError("multi-disk ZIP archives are not supported")
+            entries_total = records_total
+            cd_size = zip64_cd_size
+            cd_offset = zip64_cd_offset
+            central_end = zip64_pos
+    elif (disk == 0xFFFF or cd_disk == 0xFFFF
+          or entries_disk == 0xFFFF or entries_total == 0xFFFF
+          or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF):
+        raise UpdateError("ZIP64 end record is missing")
+
+    if disk != 0 or cd_disk != 0:
+        raise UpdateError("multi-disk ZIP archives are not supported")
+    if not zip64 and entries_disk != entries_total:
+        raise UpdateError("ZIP central directory entry count mismatch")
+    if zip64 and (
+            (standard_entries_disk == 0xFFFF)
+            != (standard_entries_total == 0xFFFF)
+            or (standard_entries_disk != 0xFFFF
+                and standard_entries_disk != standard_entries_total)):
+        raise UpdateError("inconsistent ZIP64 entry counts")
+    if entries_total > _TAR_MAX_MEMBERS:
+        raise UpdateError(f"ZIP archive has more than {_TAR_MAX_MEMBERS} members")
+    if cd_size > _ZIP_MAX_CENTRAL_DIRECTORY_BYTES:
+        raise UpdateError("ZIP central directory exceeds the size limit")
+
+    central_start = central_end - cd_size
+    concat = central_start - cd_offset
+    if central_start < 0 or concat < 0 or central_end > file_size:
+        raise UpdateError("invalid ZIP central directory bounds")
+    end = central_start + cd_size
+    pos = central_start
+    count = 0
+    while pos < end:
+        if count >= _TAR_MAX_MEMBERS or end - pos < _ZIP_CENTRAL_HEADER_SIZE:
+            raise UpdateError("invalid ZIP central directory entry count")
+        header = _zip_read_exact(fp, _ZIP_CENTRAL_HEADER_SIZE, pos)
+        if header[:4] != _ZIP_CENTRAL_SIGNATURE:
+            raise UpdateError("invalid ZIP central directory signature")
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", header, 28)
+        record_size = _ZIP_CENTRAL_HEADER_SIZE + name_len + extra_len + comment_len
+        if record_size > end - pos:
+            raise UpdateError("truncated ZIP central directory entry")
+        pos += record_size
+        count += 1
+    if pos != end or count != entries_total:
+        raise UpdateError("ZIP central directory entry count mismatch")
+    return {
+        "count": count, "size": cd_size, "start": central_start,
+        "concat": concat, "comment": comment, "file_size": file_size,
+    }
+
+
+def _check_zip_central_directory_file(fp) -> tuple[int, int, int]:
+    metadata = _zip_directory_metadata(fp)
+    return metadata["count"], metadata["size"], metadata["start"]
+
+
+def _check_zip_central_directory(archive: Path) -> tuple[int, int, int]:
+    with archive.open("rb") as fp:
+        return _check_zip_central_directory_file(fp)
+
+
+class _BoundedZipFile(zipfile.ZipFile):
+    """ZipFile reader whose central-directory allocations are pre-bounded."""
+
+    def _RealGetContents(self) -> None:
+        metadata = _zip_directory_metadata(self.fp)
+        self.start_dir = metadata["start"]
+        self._comment = metadata["comment"]
+        # The metadata scan has already bounded both dimensions.  This read is
+        # therefore at most 16 MiB, and no ZipInfo exists yet.
+        data = _zip_read_exact(self.fp, metadata["size"], metadata["start"])
+        pos = 0
+        for _ in range(metadata["count"]):
+            if len(data) - pos < _ZIP_CENTRAL_HEADER_SIZE:
+                raise UpdateError("truncated ZIP central directory entry")
+            centdir = struct.unpack_from("<4s4B4HL2L5H2L", data, pos)
+            if centdir[0] != _ZIP_CENTRAL_SIGNATURE:
+                raise UpdateError("invalid ZIP central directory signature")
+            name_len, extra_len, comment_len = centdir[12:15]
+            record_size = _ZIP_CENTRAL_HEADER_SIZE + name_len + extra_len + comment_len
+            if record_size > len(data) - pos:
+                raise UpdateError("truncated ZIP central directory entry")
+            name_start = pos + _ZIP_CENTRAL_HEADER_SIZE
+            extra_start = name_start + name_len
+            comment_start = extra_start + extra_len
+            raw_name = data[name_start:extra_start]
+            filename = raw_name.decode("utf-8" if centdir[5] & 0x800 else "cp437")
+            info = zipfile.ZipInfo(filename)
+            info.extra = data[extra_start:comment_start]
+            info.comment = data[comment_start:comment_start + comment_len]
+            (info.create_version, info.create_system, info.extract_version,
+             info.reserved, info.flag_bits, info.compress_type, raw_time,
+             raw_date, info.CRC, info.compress_size, info.file_size) = centdir[1:12]
+            info.volume, info.internal_attr, info.external_attr = centdir[15:18]
+            info.header_offset = centdir[18]
+            info._raw_time = raw_time
+            info.date_time = ((raw_date >> 9) + 1980, (raw_date >> 5) & 0xF,
+                              raw_date & 0x1F, raw_time >> 11,
+                              (raw_time >> 5) & 0x3F, (raw_time & 0x1F) * 2)
+            if info.extract_version > zipfile.MAX_EXTRACT_VERSION:
+                raise UpdateError("unsupported ZIP member version")
+            if centdir[15] != 0:
+                raise UpdateError("multi-disk ZIP archives are not supported")
+            # ZIP64 extra fields can replace the relative local-header offset;
+            # add the prepended-data adjustment exactly once afterwards.
+            if _DECODE_EXTRA_WITH_CRC:
+                info._decodeExtra(zlib.crc32(raw_name))
+            else:
+                info._decodeExtra()
+            info.header_offset += metadata["concat"]
+            if (info.header_offset < 0
+                    or info.header_offset + 30 > metadata["file_size"]
+                    or info.compress_size < 0
+                    or info.compress_size > metadata["file_size"]):
+                raise UpdateError("invalid ZIP member bounds")
+            self.filelist.append(info)
+            self.NameToInfo[info.filename] = info
+            pos += record_size
+        if pos != len(data) or len(self.filelist) != metadata["count"]:
+            raise UpdateError("ZIP central directory entry count mismatch")
 
 
 def _zip_kind(info: zipfile.ZipInfo) -> str:
@@ -1371,18 +1672,19 @@ def _extract_tar_manual(t: tarfile.TarFile, members: list[tarfile.TarInfo],
     def make_link(member: tarfile.TarInfo) -> None:
         target = _tar_target(staging, member)
         _require_directory(target.parent, create=True)
-        link_path = _tar_path(member.linkname, member, link=True)
         try:
+            member_path = _tar_path(member.name, member)
+            _, resolved = _link_target_parts(
+                member_path, member.linkname, hard=member.islnk())
             if member.issym():
-                member_path = _tar_path(member.name, member)
-                link_target = staging.joinpath(
-                    *member_path.parent.parts, *link_path.parts)
-                if not _is_within(staging, link_target):
-                    raise UpdateError(
-                        f"unsafe tar link target {member.linkname!r}: escapes destination")
+                if os.name == "nt":
+                    raise UpdateError("tar symlink members are not supported on Windows")
                 os.symlink(member.linkname, target)
             else:
-                source = staging.joinpath(*link_path.parts)
+                # Hard-link targets are archive-root relative.  Use the
+                # normalized parts so a lexical ``..`` cannot redirect the
+                # source lookup through a link.
+                source = staging.joinpath(*resolved)
                 if not _is_within(staging, source):
                     raise UpdateError(
                         f"unsafe tar hard link {member.name!r}: target escapes destination")
@@ -1417,28 +1719,28 @@ def extract_archive(archive: Path, dest: Path) -> None:
     verified, staging = _fresh_destination(dest)
     try:
         if is_zip:
-            with zipfile.ZipFile(archive) as z:
-                infos = _zip_members(z)
-                _extract_zip(z, infos, staging)
+            with archive.open("rb") as raw:
+                with _BoundedZipFile(raw) as z:
+                    infos = _zip_members(z)
+                    _extract_zip(z, infos, staging)
         else:
             with tarfile.open(archive, "r:gz") as t:
                 members = _tar_members(t, staging)
                 filter_func = getattr(tarfile, "data_filter", None)
-                if callable(filter_func):
-                    # Defer links just as in the manual extractor: hard links
-                    # may refer to a regular file later in the archive, and a
-                    # link must not redirect a subsequent regular-file write.
-                    ordered = [m for m in members if m.isdir() or m.isreg()]
-                    ordered += [m for m in members if m.issym() or m.islnk()]
-                    t.extractall(staging, members=ordered, filter=filter_func)
+                has_links = any(m.issym() or m.islnk() for m in members)
+                if callable(filter_func) and not has_links:
+                    t.extractall(staging, members=members, filter=filter_func)
                 else:
-                    # Capability, not version: patched 3.10/3.11 backports the
-                    # filter. Older interpreters use the bounded manual path;
-                    # never fall back to an unfiltered extractall.
+                    # Link-bearing archives always use the bounded no-follow
+                    # extractor, even when data_filter exists: hard-link
+                    # targets must be checked as regular files before os.link.
+                    # Capability, not version, selects the filter for the
+                    # link-free case; never use an unfiltered extractall.
                     _extract_tar_manual(t, members, staging)
         _verify_extracted_tree(staging)
         _merge_staging(staging, verified)
-    except (zipfile.BadZipFile, tarfile.TarError, RuntimeError, OSError, KeyError) as exc:
+    except (zipfile.BadZipFile, tarfile.TarError, RuntimeError, OSError, KeyError,
+            ValueError, EOFError, struct.error) as exc:
         raise UpdateError(f"could not safely extract archive: {exc}") from exc
     finally:
         _cleanup_staging(staging)

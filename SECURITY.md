@@ -33,6 +33,8 @@ What that means in practice:
   verifies system CAs by default and never disables certificate checks;
   `LLAMA_MONITOR_TLS_CA` is an explicit opt-in for a private CA or self-signed
   certificate bundle, and token-bearing requests ignore environment proxies.
+  Non-loopback plaintext panel requests are refused before any token header is
+  sent.
 - **Hardened update paths.** The panel self-update is `git merge --ff-only`
   (it never rewrites local work); the llama.cpp updater verifies every download
   against its declared size and the sha256 GitHub publishes for the asset (plus

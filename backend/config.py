@@ -26,9 +26,8 @@ import threading
 import time
 import uuid
 import ipaddress
-from functools import lru_cache
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
@@ -107,6 +106,25 @@ def normalize_path_str(value: str) -> str:
     while len(s) > 1 and s[-1] in "/\\" and not re.fullmatch(r"[A-Za-z]:[/\\]", s):
         s = s[:-1]
     return s
+
+
+def parse_nonnegative_int(value: Any) -> Optional[int]:
+    """Parse an integer without coercing booleans, floats, or signs.
+
+    Telemetry JSON and command-line values occasionally contain strings, so
+    decimal digit strings are accepted as well as actual integers. Everything
+    else is malformed for counter/identifier purposes.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]+", value) is None:
+        return None
+    try:
+        return int(value, 10)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -330,32 +348,46 @@ class AppConfig(BaseModel):
 
     def resolved_exe(self) -> Optional[str]:
         """Resolve the llama-server executable path (PATH lookup supported)."""
-        exe = self.llama_server_exe.strip()
+        raw = self.llama_server_exe
+        if not isinstance(raw, str) or any(c in raw for c in ("\0", "\r", "\n")):
+            return None
+        exe = raw.strip()
         if not exe:
             return None
         return resolve_exe_path(exe)
 
 
+def _is_batch_exe(exe: str) -> bool:
+    """Whether Windows would treat this path as a command script."""
+    return os.name == "nt" and exe.rstrip(" .").lower().endswith((".bat", ".cmd"))
+
+
+def _validate_launch_value(value: Any, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if any(c in value for c in ("\0", "\r", "\n")):
+        raise ValueError(f"{label} cannot contain NUL or line breaks")
+    return value
+
+
 def resolve_exe_path(exe: str) -> Optional[str]:
-    """Resolve an executable path, tolerating a directory that *contains* it.
+    """Resolve a real executable, tolerating a directory that contains it.
 
-    Users often paste the folder an extracted llama.cpp build lives in
-    (e.g. ``C:\\llama-b10448-...\\``) instead of the server exe inside it.
-    Windows' CreateProcess cannot launch a directory (it fails with WinError
-    5, "access denied"), so we resolve to the exe within it — both the
-    Windows (``llama-server.exe``) and the Linux/macOS (``llama-server``)
-    names.
-
-    Values reaching here are already normalized by the AppConfig validator;
-    the extra normalize covers callers feeding a raw string (defense in
-    depth, #84).
+    Windows batch files are deliberately not launched through a shell. They
+    are rejected here and by ``spawn_argv`` so every caller gets the same
+    fail-closed behavior.
     """
+    if not isinstance(exe, str) or any(c in exe for c in ("\0", "\r", "\n")):
+        return None
     exe = normalize_path_str(exe)
+    if _is_batch_exe(exe):
+        log.error("llama_server_exe must name a real executable, not a batch file")
+        return None
     path = Path(exe).expanduser()
     if path.is_dir():
         for name in ("llama-server.exe", "llama-server"):
             candidate = path / name
-            if candidate.exists():
+            if candidate.exists() and not _is_batch_exe(str(candidate)):
                 log.warning(
                     "llama_server_exe points at a directory; using %s", candidate
                 )
@@ -368,35 +400,28 @@ def resolve_exe_path(exe: str) -> Optional[str]:
     if path.exists():
         return str(path)
     if "/" not in exe and "\\" not in exe:
-        return shutil.which(exe)
+        resolved = shutil.which(exe)
+        if resolved is not None and not _is_batch_exe(resolved):
+            return resolved
     return None
 
 
-def _ps_single_quote(value: str) -> str:
-    """Quote data for a fixed PowerShell -Command script."""
-    if "\0" in value:
-        raise ValueError("NUL is not valid in a launch path or argument")
-    return "'" + value.replace("'", "''") + "'"
-
-
 def spawn_argv(exe: str, *args: str) -> list[str]:
-    """Build the argv used to launch the server executable.
+    """Return a direct, shell-free argv for a real executable.
 
-    Windows' CreateProcess cannot execute .bat/.cmd files directly. A fixed
-    PowerShell launcher receives the batch path and argv as quoted data and
-    splats the resulting array; untrusted values are never interpolated into
-    a cmd.exe command line, where `&` and other metacharacters could run a
-    second command. Plain executables are returned unchanged.
+    In particular, Windows ``.bat``/``.cmd`` files are rejected rather than
+    passed through ``cmd.exe`` or PowerShell. NUL and line breaks are rejected
+    in both the executable and every argument before any process is spawned.
     """
-    if os.name == "nt" and exe.lower().endswith((".bat", ".cmd")):
-        payload = json.dumps(list(args), ensure_ascii=True)
-        script = (
-            f"$bat = {_ps_single_quote(exe)}; "
-            f"$argv = @(ConvertFrom-Json -InputObject {_ps_single_quote(payload)}); "
-            "& $bat @argv; exit $LASTEXITCODE"
-        )
-        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
-    return [exe, *args]
+    _validate_launch_value(exe, "executable path")
+    if not exe.strip():
+        raise ValueError("executable path cannot be empty")
+    checked_args = [
+        _validate_launch_value(arg, "launch argument") for arg in args
+    ]
+    if _is_batch_exe(exe):
+        raise ValueError("Windows batch files are not supported; use a real executable")
+    return [exe, *checked_args]
 
 
 def no_window_kwargs() -> dict:
@@ -408,38 +433,80 @@ def no_window_kwargs() -> dict:
     return {}
 
 
-def loopback_bind(bind: str | None) -> bool:
-    """True when a server bound to `bind` is reachable on 127.0.0.1.
-
-    (#112) Empty/loopback/wildcard binds are; a server bound to a specific
-    NIC address is NOT — its loopback port never opens, so the panel's
-    readiness probe and its internal HTTP calls must dial the bound host.
-    """
-    h = (bind or "").strip().strip("[]")
-    return (not h or h in ("0.0.0.0", "::", "localhost", "::1")
-            or h.startswith("127."))
-
-
-def server_client_host(bind: str | None) -> str:
-    """Host the panel dials to reach a server bound to `bind` (#112);
-    URL-safe (bare IPv6 gets bracketed)."""
-    if loopback_bind(bind):
-        return "127.0.0.1"
-    h = (bind or "").strip().strip("[]")
-    return f"[{h}]" if ":" in h else h
+def _host_without_brackets(value: str) -> Optional[str]:
+    if not isinstance(value, str) or any(c in value for c in ("\0", "\r", "\n")):
+        return None
+    text = value.strip()
+    if not text or any(c in text for c in ("\0", "\r", "\n", "%")):
+        return None
+    if any(c in text for c in ("/", "\\", "@", "?", "#")) or "://" in text:
+        return None
+    if text.startswith("[") or text.endswith("]"):
+        if not (text.startswith("[") and text.endswith("]")):
+            return None
+        text = text[1:-1]
+        if not text or "[" in text or "]" in text:
+            return None
+    elif "[" in text or "]" in text:
+        return None
+    if any(c.isspace() for c in text):
+        return None
+    return text
 
 
 def _canonical_ip(value: str):
-    value = value.strip().strip("[]").split("%", 1)[0]
-    ip = ipaddress.ip_address(value)
+    if not isinstance(value, str):
+        raise ValueError("not an IP address")
+    text = value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    # Interface and resolver records can carry a scope ID. It is not part of
+    # the canonical address used for comparison.
+    text = text.split("%", 1)[0]
+    ip = ipaddress.ip_address(text)
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip
 
 
-@lru_cache(maxsize=1)
+def loopback_bind(bind: str | None) -> bool:
+    """True when a bind is empty, wildcard, localhost, or loopback."""
+    if bind is None:
+        return True
+    if not isinstance(bind, str) or any(c in bind for c in ("\0", "\r", "\n")):
+        return False
+    value = bind.strip()
+    if not value or value.lower() == "localhost":
+        return True
+    candidate = _host_without_brackets(value)
+    if candidate is None:
+        return False
+    try:
+        ip = _canonical_ip(candidate)
+    except ValueError:
+        return False
+    return bool(ip.is_loopback or ip.is_unspecified)
+
+
+def server_client_host(bind: str | None) -> str:
+    """Return a URL-safe host for a validated bind/address."""
+    if loopback_bind(bind):
+        return "127.0.0.1"
+    if not isinstance(bind, str):
+        return ""
+    value = bind.strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    return f"[{value}]" if ":" in value else value
+
+
 def _local_interface_ips() -> frozenset[str]:
-    """Canonical addresses assigned to this machine's network interfaces."""
+    """Read the current interface addresses on every call.
+
+    Interface membership can change while the panel is running; a process-
+    lifetime cache would make a newly assigned address look remote (or an old
+    address look local) indefinitely.
+    """
     import psutil
 
     found: set[str] = set()
@@ -448,62 +515,98 @@ def _local_interface_ips() -> frozenset[str]:
     except (OSError, psutil.Error):
         return frozenset()
     for addresses in interfaces.values():
-        for address in addresses:
+        for address in addresses or ():
             try:
                 found.add(str(_canonical_ip(address.address)))
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, TypeError):
                 continue
     return frozenset(found)
 
 
-def _is_local_ip(ip) -> bool:
-    return bool(ip.is_loopback or ip.is_unspecified or str(ip) in _local_interface_ips())
+def _is_local_ip(ip, local_ips: Optional[frozenset[str]] = None) -> bool:
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    if local_ips is None:
+        local_ips = _local_interface_ips()
+    return str(ip) in local_ips
+
+
+def _resolved_local_ips(host: str, *, allow_hostnames: bool = True) -> list[str]:
+    """Return validated numeric addresses, never a hostname to dial later."""
+    if not isinstance(host, str) or any(c in host for c in ("\0", "\r", "\n")):
+        return []
+    value = host.strip()
+    if not value or value.lower() == "localhost":
+        return ["127.0.0.1"]
+    candidate = _host_without_brackets(value)
+    if candidate is None:
+        return []
+    try:
+        ip = _canonical_ip(candidate)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return [str(ip)] if _is_local_ip(ip) else []
+    if not allow_hostnames or ":" in candidate:
+        return []
+    try:
+        infos = socket.getaddrinfo(candidate, None, type=socket.SOCK_STREAM)
+    except (OSError, socket.gaierror, UnicodeError):
+        return []
+    if not infos:
+        return []
+    local_ips = _local_interface_ips()
+    resolved: list[str] = []
+    for info in infos:
+        try:
+            raw = info[4][0]
+            if "%" in raw:
+                return []
+            address = _canonical_ip(raw)
+        except (ValueError, IndexError, TypeError):
+            return []
+        if not _is_local_ip(address, local_ips):
+            return []
+        if str(address) not in resolved:
+            resolved.append(str(address))
+    return resolved
+
+
+def local_upstream_host(host: str, *, allow_hostnames: bool = True) -> Optional[str]:
+    """Return a numeric local address suitable for an outbound connection.
+
+    Hostnames are resolved and every answer is checked before the first
+    numeric address is returned. The caller therefore never asks the HTTP
+    client to resolve the same hostname a second time (DNS TOCTOU). Set
+    ``allow_hostnames=False`` for callers that only trust numeric binds.
+    """
+    addresses = _resolved_local_ips(host, allow_hostnames=allow_hostnames)
+    return addresses[0] if addresses else None
 
 
 def is_local_host(host: str) -> bool:
-    """Whether a bind/proxy host can only refer to this machine.
+    """Whether a bind can only refer to this machine.
 
-    Wildcard and loopback binds are allowed. A specific NIC address or a
-    hostname is allowed only when every resolved address belongs to a local
-    interface; private/remote addresses are not trusted by heuristic.
+    Wildcard and loopback addresses are allowed. Hostnames are accepted only
+    when every resolved address is local; outbound users should use
+    ``validate_local_host`` so the connection uses the validated numeric
+    result rather than resolving the name again.
     """
-    if not isinstance(host, str):
-        return False
-    value = host.strip()
-    if not value or value.lower() == "localhost" or value in ("0.0.0.0", "::"):
-        return True
-    if any(c in value for c in ("/", "@", "?", "#")) or "://" in value:
-        return False
-    if value.startswith("[") and not value.endswith("]"):
-        return False
-    try:
-        return _is_local_ip(_canonical_ip(value))
-    except ValueError:
-        pass
-    # Hostnames are accepted only when they resolve exclusively locally.
-    if ":" in value or any(c.isspace() for c in value):
-        return False
-    try:
-        infos = socket.getaddrinfo(value, None, type=socket.SOCK_STREAM)
-    except (OSError, socket.gaierror):
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        try:
-            if not _is_local_ip(_canonical_ip(info[4][0])):
-                return False
-        except (ValueError, IndexError, TypeError):
-            return False
-    return True
+    return bool(_resolved_local_ips(host))
 
 
 def validate_local_host(host: str) -> str:
-    if not is_local_host(host):
+    """Validate a bind and return its numeric connection address.
+
+    Returning the numeric result is intentional: callers must not validate a
+    hostname and then pass that same hostname to a socket or HTTP client.
+    """
+    addresses = _resolved_local_ips(host)
+    if not addresses:
         raise ValueError(
             "server host must be loopback, a wildcard bind, or a local interface address"
         )
-    return host
+    return addresses[0]
 
 
 def onefile_relaunch_env() -> dict[str, str]:

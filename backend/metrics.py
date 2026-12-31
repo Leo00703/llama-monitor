@@ -26,7 +26,7 @@ from typing import Any, Callable, Optional
 import httpx
 import psutil
 
-from .config import no_window_kwargs
+from .config import no_window_kwargs, parse_nonnegative_int
 
 log = logging.getLogger("llama-monitor.metrics")
 
@@ -71,7 +71,11 @@ def parse_prometheus(text: str) -> dict[str, Optional[float]]:
             value = float(raw) if raw is not None else None
         except (TypeError, ValueError, OverflowError):
             value = None
-        result[key] = value if value is not None and math.isfinite(value) else None
+        result[key] = (
+            value
+            if value is not None and math.isfinite(value) and value >= 0
+            else None
+        )
     return result
 
 
@@ -92,13 +96,19 @@ def _to_float(value: str) -> Optional[float]:
 
 
 def _parse_int(value: Any) -> Optional[int]:
-    """Parse a telemetry integer, returning None for malformed values."""
-    if value is None:
+    """Parse a nonnegative telemetry integer without lossy coercion."""
+    return parse_nonnegative_int(value)
+
+
+def _counter_number(value: Any) -> Optional[float]:
+    """Validate a stored Prometheus counter without accepting booleans."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        return int(value)
+        result = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
+    return result if math.isfinite(result) and result >= 0 else None
 
 
 def run_nvidia_smi() -> Optional[list[dict]]:
@@ -125,11 +135,14 @@ def run_nvidia_smi() -> Optional[list[dict]]:
     gpus: list[dict] = []
     for line in out.stdout.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 9 or parts[0] in ("", "[N/A]"):
+        if len(parts) < 9:
+            continue
+        index = _parse_int(parts[0])
+        if index is None:
             continue
         gpus.append(
             {
-                "index": _to_float(parts[0]) or 0.0,
+                "index": index,
                 "name": parts[1],
                 "util_percent": _to_float(parts[2]),
                 "vram_used_mb": _to_float(parts[3]),
@@ -284,9 +297,11 @@ class MetricsCollector:
         polls — the panel's internal /metrics + /slots GETs must carry the
         preset's API key or every poll 401s under --api-key (#99).
         `get_base_url` returns the http://host:port to dial — the bound host,
-        not loopback, for a NIC-bound server (#112); None falls back to
-        loopback + the snapshot port."""
+        not loopback, for a NIC-bound server (#112). With no callback the
+        collector uses loopback; a configured callback returning None refuses
+        the sample instead of falling back with credentials."""
         self._get_auth = get_auth or (lambda: {})
+        self._base_url_configured = get_base_url is not None
         self._get_base_url = get_base_url or (lambda: None)
         psutil.cpu_percent()
         psutil.cpu_percent(percpu=True)
@@ -338,8 +353,23 @@ class MetricsCollector:
         }
 
     async def _inference(self, port: int) -> Optional[dict]:
-        base = self._get_base_url() or f"http://127.0.0.1:{port}"
-        headers = self._get_auth() or {}
+        # A configured base-url callback returning None is a validation
+        # refusal, not permission to fall back to loopback with credentials.
+        try:
+            base = self._get_base_url() if self._base_url_configured else None
+        except Exception:
+            return None
+        if self._base_url_configured:
+            if not isinstance(base, str) or not base:
+                return None
+        else:
+            base = f"http://127.0.0.1:{port}"
+        try:
+            headers = self._get_auth() or {}
+        except Exception:
+            return None
+        if not isinstance(headers, dict):
+            return None
         # One long-lived client, two concurrent GETs (#106 O3): the old code
         # rebuilt the AsyncClient every 1.5 s tick (fresh TCP handshake,
         # zero keep-alive) and fetched /slots only after /metrics returned.
@@ -354,10 +384,11 @@ class MetricsCollector:
         )
         _CONN_FAIL = (httpx.ConnectError, httpx.ConnectTimeout)
         if (isinstance(mres, _CONN_FAIL) and isinstance(sres, _CONN_FAIL)
-                and "127.0.0.1" not in base):
-            # #112: the launch host (preset) may not be where an ADOPTED
-            # external server actually listens — one loopback retry. A
-            # firewalled/dropped NIC address raises ConnectTimeout, which
+                and "127.0.0.1" not in base and not headers):
+            # #112: an uncredentialed external server may actually listen on
+            # loopback rather than the launch host. Never retry a credentialed
+            # upstream at a different address with the same Authorization header.
+            # A firewalled/dropped NIC address raises ConnectTimeout, which
             # is NOT a ConnectError subclass in httpx (0.28).
             base = f"http://127.0.0.1:{port}"
             mres, sres = await asyncio.gather(
@@ -389,11 +420,10 @@ class MetricsCollector:
         now = time.time()
 
         slots: list[dict] = []
+        current_slot_counters: dict[int, tuple[int, int]] = {}
+        seen_slot_ids: set[int] = set()
         ctx_total = 0
         ctx_used = 0
-        n_decoded_sum = 0
-        n_prompt_sum = 0
-        have_decoded = False
         if sres.status_code == 200:
             try:
                 slot_payload = sres.json()
@@ -404,81 +434,123 @@ class MetricsCollector:
             for s in slot_payload:
                 if not isinstance(s, dict):
                     continue
-                raw_ctx = _parse_int(s.get("n_ctx"))
-                raw_prompt = _parse_int(s.get("n_prompt_tokens"))
-                raw_id = _parse_int(s.get("id"))
-                # A partially malformed record must not contribute a fake
-                # zero baseline (which would create a huge delta next tick).
-                if raw_ctx is None or raw_prompt is None or raw_id is None:
+                n_ctx = _parse_int(s.get("n_ctx"))
+                n_prompt = _parse_int(s.get("n_prompt_tokens"))
+                slot_id = _parse_int(s.get("id"))
+                # Never turn a malformed or negative value into a zero
+                # baseline: the next scrape would invent a large delta.
+                if (n_ctx is None or n_prompt is None or slot_id is None
+                        or slot_id in seen_slot_ids):
                     continue
-                n_ctx = max(0, raw_ctx)
-                n_prompt = max(0, raw_prompt)
-                busy = s.get("is_processing") is True or s.get("is_processing") == 1
                 nt = s.get("next_token")
-                if isinstance(nt, list) and nt and isinstance(nt[0], dict):
-                    # current llama.cpp wraps next_token as a one-element
-                    # array (server-context.cpp to_json); older builds
-                    # return the object directly — accept both (#195)
-                    nt = nt[0]
-                raw_decoded = _parse_int(nt.get("n_decoded")) if isinstance(nt, dict) else None
-                n_decoded = max(0, raw_decoded) if raw_decoded is not None else None
-                # n_prompt_tokens is the slot's current token count: current
-                # llama.cpp appends generated tokens to its prompt/token list,
-                # so n_decoded is a separate rate counter, not extra context.
-                # The value persists after a request, so report it when idle.
+                if isinstance(nt, list):
+                    # Current builds wrap next_token in a one-element array;
+                    # older builds return the object directly (#195).
+                    if len(nt) > 1 or (nt and not isinstance(nt[0], dict)):
+                        continue
+                    nt = nt[0] if nt else None
+                decoded: Optional[int] = None
+                if nt is not None:
+                    if not isinstance(nt, dict):
+                        continue
+                    if nt.get("n_decoded") is not None:
+                        decoded = _parse_int(nt.get("n_decoded"))
+                        if decoded is None:
+                            continue
+                seen_slot_ids.add(slot_id)
+                processing = s.get("is_processing")
+                speculative = s.get("speculative")
+                busy = processing is True or (
+                    isinstance(processing, int)
+                    and not isinstance(processing, bool)
+                    and processing == 1
+                )
+                is_spec = speculative is True or (
+                    isinstance(speculative, int)
+                    and not isinstance(speculative, bool)
+                    and speculative == 1
+                )
+                # n_prompt_tokens is already the slot's current token count;
+                # generated tokens must not be added to context usage again.
                 used = min(n_prompt, n_ctx)
-                if n_decoded is not None:
-                    have_decoded = True
-                    n_decoded_sum += n_decoded
-                n_prompt_sum += n_prompt
                 ctx_total += n_ctx
                 ctx_used += used
+                if decoded is not None:
+                    current_slot_counters[slot_id] = (n_prompt, decoded)
                 slots.append(
                     {
-                        "id": max(0, raw_id),
+                        "id": slot_id,
                         "busy": busy,
-                        "speculative": s.get("speculative") is True or s.get("speculative") == 1,
+                        "speculative": is_spec,
                         "n_ctx": n_ctx,
                         "used": used,
                     }
                 )
 
-        prev = self._baseline
-        dt = now - prev["ts"] if prev is not None and prev.get("port") == port else 0.0
-        if (dt > 0.2 and have_decoded and prev.get("n_decoded") is not None
-                and prev.get("n_prompt") is not None):
-            # Live slot-based rates. Recent llama.cpp only updates the
-            # /metrics token counters when a request completes, so they read
-            # 0 while generating. /slots exposes per-slot progress instead:
-            # n_decoded counts every accepted token (spec-decode aware) and
-            # n_prompt_tokens grows while the prompt is being processed.
-            if any(s["busy"] for s in slots):
-                dgen = (n_decoded_sum - prev["n_decoded"]) / dt
-                if dgen > 0:
-                    gen_tps = round(dgen, 2)
-                elif (n_prompt_sum - prev["n_prompt"]) / dt > 0:
-                    prompt_tps = round((n_prompt_sum - prev["n_prompt"]) / dt, 2)
-        elif (
-            dt > 0.2
-            and prompt_tokens is not None
-            and gen_tokens is not None
-            and prev is not None
-            and prev.get("prompt_tokens") is not None
-            and prev.get("gen_tokens") is not None
-            and prompt_tokens >= prev["prompt_tokens"]
-            and gen_tokens >= prev["gen_tokens"]
-        ):
-            # Older builds without slot token progress: counter deltas.
-            prompt_tps = round((prompt_tokens - prev["prompt_tokens"]) / dt, 2)
-            gen_tps = round((gen_tokens - prev["gen_tokens"]) / dt, 2)
+        prev = self._baseline if isinstance(self._baseline, dict) else None
+        prev_slots = prev.get("slots", {}) if prev is not None else {}
+        if not isinstance(prev_slots, dict):
+            prev_slots = {}
+        dt = 0.0
+        if prev is not None and prev.get("port") == port:
+            previous_ts = prev.get("ts")
+            if (
+                isinstance(previous_ts, (int, float))
+                and not isinstance(previous_ts, bool)
+                and math.isfinite(previous_ts)
+            ):
+                dt = now - previous_ts
+        prompt_delta_sum = 0
+        decoded_delta_sum = 0
+        rate_pairs = 0
+        if prev is not None and prev.get("port") == port and dt > 0.2:
+            # A rate needs the same slot ID and both counters in both
+            # scrapes. Missing, partial, duplicate, or reset baselines are
+            # unavailable rather than zero.
+            for slot_id, (n_prompt, n_decoded) in current_slot_counters.items():
+                previous = prev_slots.get(slot_id)
+                if not isinstance(previous, dict):
+                    continue
+                old_prompt = _parse_int(previous.get("prompt"))
+                old_decoded = _parse_int(previous.get("decoded"))
+                if old_prompt is None or old_decoded is None:
+                    continue
+                prompt_delta = n_prompt - old_prompt
+                decoded_delta = n_decoded - old_decoded
+                if prompt_delta < 0 or decoded_delta < 0:
+                    continue
+                prompt_delta_sum += prompt_delta
+                decoded_delta_sum += decoded_delta
+                rate_pairs += 1
+            if rate_pairs:
+                # Zero is a real measurement; None means no complete pair.
+                prompt_tps = round(prompt_delta_sum / dt, 2)
+                gen_tps = round(decoded_delta_sum / dt, 2)
+
+        if rate_pairs == 0 and dt > 0.2 and prev is not None:
+            old_prompt_tokens = _counter_number(prev.get("prompt_tokens"))
+            old_gen_tokens = _counter_number(prev.get("gen_tokens"))
+            if (
+                prompt_tokens is not None
+                and gen_tokens is not None
+                and old_prompt_tokens is not None
+                and old_gen_tokens is not None
+                and prompt_tokens >= old_prompt_tokens
+                and gen_tokens >= old_gen_tokens
+            ):
+                # Older builds without usable per-slot progress: counter deltas.
+                prompt_tps = round((prompt_tokens - old_prompt_tokens) / dt, 2)
+                gen_tps = round((gen_tokens - old_gen_tokens) / dt, 2)
 
         self._baseline = {
             "ts": now,
             "port": port,
             "prompt_tokens": prompt_tokens,
             "gen_tokens": gen_tokens,
-            "n_decoded": n_decoded_sum if have_decoded else None,
-            "n_prompt": n_prompt_sum if have_decoded else None,
+            "slots": {
+                slot_id: {"prompt": counters[0], "decoded": counters[1]}
+                for slot_id, counters in current_slot_counters.items()
+            },
         }
 
         return {

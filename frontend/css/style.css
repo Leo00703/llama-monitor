@@ -1017,6 +1017,7 @@ body.nav-locked { overflow: hidden; }
   .metric-bar-track { height: 26px; }
   .metric-bar-pct { font-size: 18px; }
   .card-head { flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .metric-card--infer .card-head { flex-wrap: wrap; }
   .card-head .row { width: 100%; }
   .row select,
   .row input[type="search"],

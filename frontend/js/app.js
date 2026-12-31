@@ -6,7 +6,7 @@
    Failures are silent — on non-secure contexts (plain http on a LAN IP)
    browsers refuse registration and the panel simply isn't installable. */
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+  navigator.serviceWorker.register(panelUrl("/sw.js"), { scope: panelUrl("/") }).catch(() => {});
 }
 
 const $ = (id) => document.getElementById(id);
@@ -31,6 +31,7 @@ let hostWasOnline = true; // (#77) one-shot toast on the online→offline edge
 // the top-bar label doesn't blink empty between an action and the next
 // state event
 let lastVersion = "";
+let stateGeneration = 0;
 
 const STATE_LABELS = {
   stopped: "stopped",
@@ -191,12 +192,25 @@ function applyState(state) {
 }
 
 async function refreshState() {
+  const my = ++stateGeneration;
   try {
-    const state = await API.get("/api/state", 5000); // lightweight probe: fail fast to "offline"
+    const data = await API.get("/api/state", 5000); // lightweight probe: fail fast to "offline"
+    if (my !== stateGeneration) return { ok: false, auth: "stale", stale: true };
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.ok === false) {
+      const err = new Error((data && data.error) || "panel returned an invalid state response");
+      err.invalidState = true;
+      err.data = data;
+      throw err;
+    }
+    const state = API.expectObject(data);
     applyState(state);
     setHost(true);
     hostWasOnline = true;
+    return { ok: true, auth: "ok", state };
   } catch (e) {
+    if (my !== stateGeneration || (e && e.staleCredential)) {
+      return { ok: false, auth: "stale", stale: true, error: e };
+    }
     hideSplash(); // unreachable or locked: show the panel + its error, no spin
     // (#127) the token gate answers 401 (api.js throws an unauthorized
     // error): the panel host IS reachable, it just wants a token — saying
@@ -207,18 +221,31 @@ async function refreshState() {
       badge.className = "badge badge-error";
       errorLabel.textContent = "panel token required — reload the page to enter it";
       setHost(true);
-    } else {
-      statusText.textContent = "offline";
+      btnStart.disabled = btnStop.disabled = btnRestart.disabled = true;
+      return { ok: false, auth: "unauthorized", error: e };
+    }
+    if (e && e.invalidState) {
+      // The host answered, but its payload is not a state object.  Keep the
+      // last known server state rather than rendering an error envelope as
+      // one, and do not misreport the host as unreachable.
+      statusText.textContent = "error";
       badge.className = "badge badge-error";
-      errorLabel.textContent = "";
-      setHost(false);
-      if (hostWasOnline) { // (#77) the badge alone is easy to miss — say it once
-        hostWasOnline = false;
-        UI.toast("can't reach the panel — retrying every 10 s", "err");
-      }
+      errorLabel.textContent = e.message;
+      setHost(true);
+      btnStart.disabled = btnStop.disabled = btnRestart.disabled = true;
+      return { ok: false, auth: "invalid", error: e };
+    }
+    statusText.textContent = "offline";
+    badge.className = "badge badge-error";
+    errorLabel.textContent = "";
+    setHost(false);
+    if (hostWasOnline) { // (#77) the badge alone is easy to miss — say it once
+      hostWasOnline = false;
+      UI.toast("can't reach the panel — retrying every 10 s", "err");
     }
     // unknown server state = unknown action validity (#127)
     btnStart.disabled = btnStop.disabled = btnRestart.disabled = true;
+    return { ok: false, auth: "offline", error: e };
   }
 }
 

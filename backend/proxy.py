@@ -121,32 +121,43 @@ class ServerProxy:
     # live server params (for the defaults UI + injection allow-list)
     # ------------------------------------------------------------------
 
-    def base_url(self) -> Optional[str]:
-        port = self._get_port()
-        if port is None:
+    def _upstream_host(self, launch: Optional[dict[str, Any]]) -> Optional[str]:
+        """Validate once and return the numeric address that may be dialed."""
+        if launch is None:
+            launch = self._get_launch()
+        if launch is None:
+            launch = {}
+        if not isinstance(launch, dict):
             return None
-        # (#112) dial the host the server actually bound — a server started
-        # with --host <LAN address> never opens loopback
-        launch = self._get_launch() or {}
         host = launch.get("host") or "127.0.0.1"
         try:
-            validate_local_host(host)
-        except ValueError:
-            log.warning("refusing non-local upstream host %r", host)
+            return validate_local_host(host)
+        except Exception:
+            log.warning("refusing non-local upstream host")
+            return None
+
+    def base_url(self) -> Optional[str]:
+        port = self._get_port()
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            return None
+        # (#112) Dial the actual launch's validated numeric address. A
+        # hostname is never resolved a second time by the HTTP client.
+        host = self._upstream_host(self._get_launch() or {})
+        if host is None:
             return None
         return f"http://{server_client_host(host)}:{port}"
 
     def auth_header(self) -> dict[str, str]:
-        """Authorization header for the panel's own polls of the live
-        server (/metrics, /slots, /props) — empty when no API key is set.
-        A llama-server started with --api-key protects every endpoint
-        except /health, so these polls must carry the preset's key (#99)."""
+        """Authorization header for validated local upstream polls only."""
         api_key = self._server_api_key()
         return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     def _server_api_key(self) -> str:
-        launch = self._get_launch() or {}
-        return (launch.get("api_key") or "").strip()
+        launch = self._get_launch()
+        if not isinstance(launch, dict) or self._upstream_host(launch) is None:
+            return ""
+        api_key = launch.get("api_key")
+        return api_key.strip() if isinstance(api_key, str) else ""
 
     async def server_params(self) -> Optional[dict[str, Any]]:
         """default_generation_settings.params from the live server, cached."""
@@ -184,6 +195,8 @@ class ServerProxy:
 
     def _saved_generation(self) -> dict[str, Any]:
         launch = self._get_launch() or {}
+        if not isinstance(launch, dict):
+            return {}
         gen = launch.get("generation")
         return gen if isinstance(gen, dict) else {}
 

@@ -11,6 +11,7 @@ requirements-tray.txt with a darwin marker).
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import os
 import shutil
@@ -20,6 +21,7 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 # The native/third-party runtime (ctypes, httpx, pystray, uvicorn, PIL and
 # the backend package) is imported by _load_stack() below — with retries —
@@ -349,6 +351,27 @@ def _panel_verify(url: str):
     return str(Path(ca).expanduser()) if ca else True
 
 
+def _check_panel_transport(url: str) -> None:
+    """Refuse plaintext non-loopback panel requests before sending headers."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("invalid panel URL")
+    if scheme == "http":
+        host = parsed.hostname.strip("[]").split("%", 1)[0]
+        loopback = host.lower() == "localhost"
+        if not loopback:
+            try:
+                ip = ipaddress.ip_address(host)
+                if ip.version == 6 and ip.ipv4_mapped is not None:
+                    ip = ip.ipv4_mapped
+                loopback = ip.is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            raise ValueError("non-loopback panel access requires HTTPS")
+
+
 # the tray authenticates with the token from the on-disk config (#92)
 _panel_token: str = ""
 
@@ -360,11 +383,13 @@ def _panel_headers() -> dict[str, str]:
 def _panel_get(url: str, path: str, timeout: float):
     # The top-level helper creates an httpx.Client; keep environment proxies
     # out of requests carrying the panel token.
+    _check_panel_transport(url)
     return httpx.get(f"{url}{path}", timeout=timeout, verify=_panel_verify(url),
                      trust_env=False, headers=_panel_headers())
 
 
 def _panel_post(url: str, path: str, timeout: float, **kwargs):
+    _check_panel_transport(url)
     return httpx.post(f"{url}{path}", timeout=timeout, verify=_panel_verify(url),
                       trust_env=False, headers=_panel_headers(), **kwargs)
 

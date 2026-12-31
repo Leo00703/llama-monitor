@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -77,6 +78,22 @@ def _git_required(root: Path, *args: str, timeout: float = 60.0,
         detail = err or out.strip() or "unknown error"
         raise _GitQueryError(f"git {command} failed: {detail}")
     return out
+
+
+_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def _normalize_sha(value: str, label: str) -> str:
+    sha = (value or "").strip().lower()
+    if not _SHA_RE.fullmatch(sha):
+        raise _GitQueryError(f"git returned an invalid {label} revision")
+    return sha
+
+
+def _full_revision(root: Path, ref: str) -> str:
+    """Return a full commit id, failing closed on empty or malformed output."""
+    return _normalize_sha(
+        _git_required(root, "rev-parse", "--verify", ref), ref)
 
 
 def _is_worktree(root: Optional[Path]) -> bool:
@@ -210,19 +227,24 @@ def _check_now() -> dict[str, Any]:
     return out
 
 
-def _dirty_lines(root: Path) -> list[str]:
-    """Changed TRACKED files (untracked strays don't block a ff-only merge,
-    so they are excluded here and in apply_update()).
+def _dirty_lines(root: Path, *, include_untracked: bool = False,
+                 include_ignored: bool = False) -> list[str]:
+    """Return changed paths from a required, NUL-delimited Git status query.
 
-    (#122) -z (NUL-separated) parsing: whitespace-splitting the plain
-    porcelain form reported garbage for renames ('R old -> new' -> the
-    path read as '-> new') and quoted spaced paths ('"my file.txt"' ->
-    'file.txt"'). With -z there is no quoting/escaping at all: every entry
-    is "XY path" terminated by NUL, and rename/copy entries carry the
-    source path in one extra NUL field. raw=True keeps the first entry's
-    leading worktree-status space from being .strip()'d off the stdout."""
-    out = _git_required(root, "status", "--porcelain", "-z",
-                        "--untracked-files=no", raw=True)
+    The default remains tracked-only for the existing fast-forward check.
+    Deferred updates opt into untracked and ignored entries so an ignored file
+    cannot be silently overwritten while the helper waits for the old app.
+
+    (#122) -z avoids quoted/whitespace path parsing.  Rename and copy entries
+    carry one additional NUL field containing the source path.
+    """
+    args = [
+        "status", "--porcelain=v1", "-z",
+        "--untracked-files=all" if include_untracked else "--untracked-files=no",
+    ]
+    if include_ignored:
+        args.append("--ignored")
+    out = _git_required(root, *args, raw=True)
     paths: list[str] = []
     fields = out.split("\0")
     skip_next = False
@@ -232,11 +254,17 @@ def _dirty_lines(root: Path) -> list[str]:
         if skip_next:  # rename/copy source path (no status prefix)
             skip_next = False
             continue
-        if field.startswith("??"):
+        if len(field) < 3 or field[2:3] != " ":
+            raise _GitQueryError("git status returned an invalid porcelain entry")
+        if field.startswith("??") and not include_untracked:
             continue
-        paths.append(field[3:] if field[2:3] == " " else field[2:])
+        if field.startswith("!!") and not include_ignored:
+            continue
+        paths.append(field[3:])
         if field[0] in ("R", "C") or field[1] in ("R", "C"):
             skip_next = True
+    if skip_next:
+        raise _GitQueryError("git status returned an incomplete rename entry")
     return paths
 
 
@@ -323,7 +351,8 @@ def _ps_str(value: str) -> str:
 
 
 def _write_bootstrap_ps1(
-    root: Path, app_path: Path, old_pid: int, result_path: Path, ref: str
+    root: Path, app_path: Path, old_pid: int, result_path: Path, ref: str,
+    expected_sha: str = "", expected_head: str = ""
 ) -> Path:
     """Write the update bootstrap script (run detached by _start_deferred)."""
     ps = (
@@ -333,6 +362,8 @@ def _write_bootstrap_ps1(
         f"$app = \"{_ps_str(str(app_path))}\"\r\n"
         f"$result = \"{_ps_str(str(result_path))}\"\r\n"
         f"$ref = \"{_ps_str(ref)}\"\r\n"
+        f"$expectedSha = \"{_ps_str(expected_sha)}\"\r\n"
+        f"$expectedHead = \"{_ps_str(expected_head)}\"\r\n"
         f"$waitMax = {BOOTSTRAP_WAIT_SECONDS}\r\n"
         "while ($waitMax -gt 0) {\r\n"
         "  $p = Get-Process -Id $oldPid -ErrorAction SilentlyContinue\r\n"
@@ -405,21 +436,64 @@ def _write_bootstrap_ps1(
         "}\r\n"
         "'pending' | Set-Content -LiteralPath $result -Encoding utf8\r\n"
         "if ($killedNote) { $killedNote | Out-File -LiteralPath $result -Append -Encoding utf8 }\r\n"
-        "$gitOut = & git -C $repo merge --ff-only $ref 2>&1\r\n"
-        "$mergeExit = $LASTEXITCODE\r\n"
-        "$gitOut | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "if ($mergeExit -ne 0) {\r\n"
-        "  'RESULT:fail' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "} else {\r\n"
-        "  $sha = & git -C $repo rev-parse --short HEAD 2>$null\r\n"
-        "  $shaExit = $LASTEXITCODE\r\n"
-        "  if ($shaExit -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) {\r\n"
-        "    'RESULT:fail' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "    'error: could not verify the updated revision; inspect git status manually' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "  } else {\r\n"
-        "    'RESULT:ok' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "    \"SHA:$sha\" | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "function Invoke-RequiredGit {\r\n"
+        "  param([string[]]$Arguments)\r\n"
+        "  $output = @(& git -C $repo @Arguments 2>&1)\r\n"
+        "  $exit = $LASTEXITCODE\r\n"
+        "  if ($null -eq $exit -or $exit -ne 0) {\r\n"
+        "    throw \"git $($Arguments[0]) failed\"\r\n"
         "  }\r\n"
+        "  return $output\r\n"
+        "}\r\n"
+        "function ConvertTo-GitSha {\r\n"
+        "  param([string[]]$Value)\r\n"
+        "  $text = ([string]($Value -join \"`n\")).Trim()\r\n"
+        "  if ($text -notmatch '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$') {\r\n"
+        "    throw 'git returned an invalid revision'\r\n"
+        "  }\r\n"
+        "  return $text.ToLowerInvariant()\r\n"
+        "}\r\n"
+        "$updateError = $null\r\n"
+        "$headAfter = ''\r\n"
+        "$gitOut = @()\r\n"
+        "try {\r\n"
+        "  if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {\r\n"
+        "    throw 'git is unavailable'\r\n"
+        "  }\r\n"
+        "  $expectedShaValue = ConvertTo-GitSha -Value $expectedSha\r\n"
+        "  $expectedHeadValue = ConvertTo-GitSha -Value $expectedHead\r\n"
+        "  $headOutput = @(Invoke-RequiredGit -Arguments @('rev-parse', '--verify', 'HEAD'))\r\n"
+        "  $currentHead = ConvertTo-GitSha -Value $headOutput\r\n"
+        "  if ($currentHead -ne $expectedHeadValue) { throw 'HEAD changed since the update was staged' }\r\n"
+        "  $remoteOutput = @(Invoke-RequiredGit -Arguments @('rev-parse', '--verify', $ref))\r\n"
+        "  $remoteSha = ConvertTo-GitSha -Value $remoteOutput\r\n"
+        "  if ($remoteSha -ne $expectedShaValue) { throw 'remote revision changed since the update was staged' }\r\n"
+        "  $aheadOutput = @(Invoke-RequiredGit -Arguments @('rev-list', '--count', \"${ref}..HEAD\"))\r\n"
+        "  $aheadText = ([string]($aheadOutput -join \"`n\")).Trim()\r\n"
+        "  if ($aheadText -notmatch '^\\d+$') { throw 'git returned an invalid ahead count' }\r\n"
+        "  if ([int]$aheadText -ne 0) { throw 'local commits are ahead of the remote' }\r\n"
+        "  # This is deliberately the last Git query before the merge.  Any\r\n"
+        "  # status entry, including untracked or ignored files, aborts safely.\r\n"
+        "  $statusOutput = @(Invoke-RequiredGit -Arguments @('status', '--porcelain=v1', '--untracked-files=all', '--ignored'))\r\n"
+        "  if ($statusOutput.Count -gt 0) { throw 'repository has local, untracked, or ignored files' }\r\n"
+        "  $gitOut = @(& git -C $repo merge --ff-only $expectedShaValue --quiet 2>&1)\r\n"
+        "  $mergeExit = $LASTEXITCODE\r\n"
+        "  if ($null -eq $mergeExit -or $mergeExit -ne 0) { throw 'git merge failed' }\r\n"
+        "  $afterOutput = @(Invoke-RequiredGit -Arguments @('rev-parse', '--verify', 'HEAD'))\r\n"
+        "  $headAfter = ConvertTo-GitSha -Value $afterOutput\r\n"
+        "  if ($headAfter -ne $expectedShaValue) { throw 'merged HEAD does not match the expected revision' }\r\n"
+        "  $postStatusOutput = @(Invoke-RequiredGit -Arguments @('status', '--porcelain=v1', '--untracked-files=all', '--ignored'))\r\n"
+        "  if ($postStatusOutput.Count -gt 0) { throw 'repository is not clean after the merge' }\r\n"
+        "} catch {\r\n"
+        "  $updateError = $_.Exception.Message\r\n"
+        "}\r\n"
+        "if ($null -ne $updateError) {\r\n"
+        "  if ($gitOut.Count -gt 0) { $gitOut | Out-File -LiteralPath $result -Append -Encoding utf8 }\r\n"
+        "  'RESULT:fail' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "  \"error: $updateError\" | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "} else {\r\n"
+        "  'RESULT:ok' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "  \"SHA:$headAfter\" | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
         "}\r\n"
         "# The old app's env carries PyInstaller onefile role vars (_PYI_*);\r\n"
         "# PyInstaller >= 6.22 would treat the relaunched exe as a spoofed\r\n"
@@ -439,11 +513,22 @@ def _write_bootstrap_ps1(
 
 
 def _start_deferred(
-    root: Path, ref: str, app_path: Path, old_pid: int
+    root: Path, ref: str, app_path: Path, old_pid: int,
+    expected_sha: str = "", expected_head: str = ""
 ) -> dict[str, Any]:
     """Stage the bootstrap helper and launch it detached; caller must exit."""
+    # Capture both ends of the expected fast-forward before the helper waits.
+    # The helper checks them again immediately before merging.
+    if not expected_head:
+        expected_head = _full_revision(root, "HEAD")
+    if not expected_sha:
+        expected_sha = _full_revision(root, ref)
+    expected_head = _normalize_sha(expected_head, "expected HEAD")
+    expected_sha = _normalize_sha(expected_sha, "expected remote")
     result_path = _result_path()
-    ps_path = _write_bootstrap_ps1(root, app_path, old_pid, result_path, ref)
+    ps_path = _write_bootstrap_ps1(
+        root, app_path, old_pid, result_path, ref,
+        expected_sha=expected_sha, expected_head=expected_head)
     kwargs = dict(no_window_kwargs())
     if os.name == "nt":
         # NO_WINDOW + NEW_PROCESS_GROUP, NOT DETACHED_PROCESS: empirically a
@@ -550,9 +635,11 @@ def _apply_update() -> dict[str, Any]:
     ref = _remote_ref(root)
     if ref is None:
         return {"ok": False, "error": "could not determine the remote default branch"}
-    dirty = _dirty_lines(root)
+    deferred = _frozen() and os.name == "nt"
+    dirty = _dirty_lines(
+        root, include_untracked=deferred, include_ignored=deferred)
     if dirty:
-        if not (_frozen() and os.name == "nt"):
+        if not deferred:
             return {"ok": False, "error": "the repo has local changes — "
                                           "commit or revert them first: "
                                           + ", ".join(dirty[:5])
@@ -571,11 +658,19 @@ def _apply_update() -> dict[str, Any]:
     # Frozen on Windows: the running exe is locked by Windows, so the merge
     # must run in the bootstrap helper AFTER this process exits (it
     # relaunches the app itself — the restart hook must not spawn anything).
-    if _frozen() and os.name == "nt":
+    if deferred:
         return _start_deferred(root, ref, Path(sys.executable), os.getpid())
-    rc, out, err = _git(root, "merge", "--ff-only", ref, "--quiet", timeout=180.0)
+    expected_head = _full_revision(root, "HEAD")
+    expected_sha = _full_revision(root, ref)
+    # Merge the captured object, not a moving ref, and never report success
+    # unless HEAD is exactly the revision that was requested.
+    rc, out, err = _git(root, "merge", "--ff-only", expected_sha, "--quiet",
+                        timeout=180.0)
     if rc != 0:
         return {"ok": False, "error": f"git merge failed: {err or out or 'unknown error'}"}
     _invalidate()
-    log.info("update applied: fast-forwarded to %s", ref)
-    return {"ok": True, "ref": ref}
+    actual_head = _full_revision(root, "HEAD")
+    if actual_head != expected_sha:
+        return {"ok": False, "error": "merged HEAD does not match the expected revision"}
+    log.info("update applied: fast-forwarded from %s to %s", expected_head, actual_head)
+    return {"ok": True, "ref": ref, "sha": actual_head}

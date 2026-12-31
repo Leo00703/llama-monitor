@@ -19,6 +19,7 @@ const Dashboard = {
   // set when the user explicitly picks in the session — suppresses the
   // auto-snap to the running preset until the next refresh/reconnect
   userPicked: false,
+  _presetsSeq: 0,
 
   init() {
     const pick = document.getElementById("preset-pick");
@@ -56,12 +57,18 @@ const Dashboard = {
   },
 
   async refreshPresets() {
+    const my = ++this._presetsSeq;
     // Preset data may have changed underneath a visible command snapshot.
     this.invalidatePreview();
     let data;
     try {
       data = API.expectObject(await API.get("/api/presets"));
+      if (my !== this._presetsSeq) return;
+      if (!Array.isArray(data.presets)) {
+        throw new Error("panel returned an invalid presets array");
+      }
     } catch (e) {
+      if (my !== this._presetsSeq) return;
       this.loaded = true; // fall back to the empty state; toast explains
       this.loadError = true;
       UI.toast(`failed to load presets: ${e}`, "err");
@@ -74,7 +81,7 @@ const Dashboard = {
     }
     this.loaded = true;
     this.loadError = false;
-    this.presets = data.presets || [];
+    this.presets = data.presets;
     this.activeId = data.active_id || "";
     this.userPicked = false;
     // while the server is up, the card shows the preset it's actually
@@ -227,6 +234,8 @@ const Dashboard = {
 
   selectPreset(id) {
     if (id !== this.selectedId) {
+      const pre = document.getElementById("flag-preview");
+      const previewVisible = !!pre && !pre.classList.contains("hidden");
       this.selectedId = id;
       this.invalidatePreview();
       this.userPicked = true;
@@ -244,9 +253,9 @@ const Dashboard = {
             UI.toast(`could not set the active preset: ${(res && res.error) || "panel did not answer"}`, "err");
         })
         .catch(() => UI.toast("could not set the active preset", "err"));
-      // keep a visible preview in sync with the new selection
-      const pre = document.getElementById("flag-preview");
-      if (!pre.classList.contains("hidden")) this.preview(true);
+      // Keep a visible preview in sync with the new selection.  Capture the
+      // visibility before invalidatePreview() hides the old snapshot.
+      if (previewVisible) this.preview(true);
     }
     this.closePick();
   },
@@ -262,8 +271,28 @@ const Dashboard = {
      argv parser after the shell, so unsafe quote/control characters are
      refused rather than emitting a command with different semantics. */
   quoteArg(token, shell) {
-    const s = String(token ?? "");
+    if (token === null || token === undefined) return null;
+    let s;
+    try { s = String(token); } catch (_) { return null; }
+    if (!["bash", "powershell", "cmd"].includes(shell)) return null;
     if (s.includes("\0")) return null;
+    // Lone UTF-16 surrogates are replaced by the browser's UTF-8 encoder,
+    // so pasting them cannot round-trip the original argv element.
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 >= s.length) return null;
+        const next = s.charCodeAt(i + 1);
+        if (next < 0xdc00 || next > 0xdfff) return null;
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) return null;
+    }
+    if (s === "") {
+      // Bash preserves a quoted empty argument.  Legacy PowerShell native
+      // argument passing (and cmd batch invocation) can discard ""; refuse
+      // to emit a command which silently changes the argument vector.
+      return shell === "bash" ? "''" : null;
+    }
     if (shell === "bash") {
       if (/[\x00-\x1f\x7f]/.test(s)) {
         // ANSI-C quoting keeps control characters on one physical line.
@@ -286,7 +315,7 @@ const Dashboard = {
       // expansions cannot be introduced by the escaping itself. Embedded
       // quotes and controls are refused: PowerShell's native-command binder
       // and the Windows CRT argv parser do not share one safe escaping rule.
-      if (/[\x00-\x1f\x7f"]/.test(s)) return null;
+      if (/[\x00-\x1f\x7f\u2028\u2029"]/.test(s)) return null;
       const escaped = s.replace(/`/g, "``").replace(/\$/g, "`$");
       // A trailing backslash run precedes the closing quote in the native
       // Windows command line. Double it so that quote closes the argument.
@@ -296,7 +325,7 @@ const Dashboard = {
     // cmd.exe expands %var% and !var! even inside double quotes and gives
     // several metacharacters special meaning around quotes. Refuse those
     // arguments instead of copying a command with different semantics.
-    if (/[\x00-\x1f\x7f%!"^&|<>()]/.test(s)) return null;
+    if (/[\x00-\x1f\x7f\u2028\u2029%!"^&|<>()]/.test(s)) return null;
     const windows = s.replace(/\\+$/, (run) => run + run);
     return `"${windows}"`;
   },
@@ -348,10 +377,16 @@ const Dashboard = {
       return;
     }
     const shell = document.getElementById("cmd-shell").value || "cmd";
-    const cont = this.SHELL_CONT[shell] || "\\";
+    if (!Object.prototype.hasOwnProperty.call(this.SHELL_CONT, shell)) {
+      UI.toast("unknown target shell — choose cmd, PowerShell, or bash", "err");
+      return;
+    }
+    const cont = this.SHELL_CONT[shell];
     const rawArgs = p.args.slice();
     const exe = this.quoteArg(p.exe, shell);
-    const args = rawArgs.map((t) => this.quoteArg(t, shell));
+    // Array.from also visits sparse slots, which must be rejected rather
+    // than becoming an accidental empty or undefined command argument.
+    const args = Array.from(rawArgs, (t) => this.quoteArg(t, shell));
     if (exe === null || args.some((a) => a === null)) {
       UI.toast("this shell cannot safely represent every argument — choose another shell", "err");
       return;
