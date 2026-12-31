@@ -96,7 +96,12 @@ python -m backend
 Then open `http://127.0.0.1:8000` (or `https://…` when TLS is configured)
 and, under **Settings**, point `llama_server_exe` at your `llama-server`
 binary. The launcher reads `panel.host`, `panel.port`, and the TLS pair from
-the saved configuration.
+the saved configuration. The tray verifies HTTPS certificates with the system
+CA by default. For a private CA or a self-signed certificate, set
+`LLAMA_MONITOR_TLS_CA` to the PEM CA/certificate bundle before starting the
+tray; this is an explicit trust opt-in, not a disabled verification mode.
+Token-bearing tray requests do not use environment proxies. The browser still
+needs to trust the certificate separately.
 
 ## Contents
 
@@ -221,9 +226,10 @@ the saved configuration.
   it from the browser (phone, tablet, desktop) to get a native app icon, a
   standalone window, and an offline shell (live data always comes from the
   network; only the UI is cached). Browsers allow installing only on a
-  secure context, so for LAN / tailscale devices enable optional TLS in
-  **Settings** (TLS certificate / key fields, off by default) — the panel
-  then serves HTTPS and Android offers the install; on tailscale a
+  secure context, so for LAN / tailscale devices configure TLS in
+  **Settings** (TLS certificate / key fields, off by default; required for
+  non-loopback binding) — the panel then serves HTTPS and Android offers the
+  install; on tailscale a
   `tailscale cert` (or `tailscale serve`) gives a fully trusted certificate.
   `localhost` (the desktop/tray case) is installable without TLS, and iOS
   can add the home-screen app even over plain http.
@@ -334,8 +340,9 @@ python -m backend
 Then open `http://127.0.0.1:8000` (or the corresponding `https://` URL when
 TLS is configured; use `https://<server-ip>:8000` for a public interface) in a
 browser. Point your OpenAI-compatible clients at
-`http(s)://<server-ip>:8000/proxy/v1/...` to have generation parameters applied
-to every request through the panel.
+`https://<server-ip>:8000/proxy/v1/...` when TLS is enabled (or `http://` for a
+loopback/plaintext setup) to have generation parameters applied to every request
+through the panel.
 Both streaming and non-streaming requests mirror the server's real status
 code and response headers (a rejected request is a real 4xx/5xx for the
 client, not a 200), and failed generations are counted in Analytics.

@@ -9,9 +9,11 @@ function settingNumber(value, fallback = 0, digits = 6) {
   return fixed.includes(".") ? fixed.replace(/\.?0+$/, "") : fixed;
 }
 
-function nonNegativeNumber(value, fallback = 0) {
+function nonNegativeNumber(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  if (typeof value === "string" && !value.trim()) return null;
   const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 const Settings = {
@@ -36,8 +38,8 @@ const Settings = {
         d = await Update.check(true); // fetches + shows the update toast if behind
         await this.refreshUpdateStatus(true, d);
         if (!d) UI.toast("update check failed", "err");
+        else if (d.ok === false || d.error) UI.toast(`update check failed: ${d.error || "panel request failed"}`, "err");
         else if (d.behind > 0) UI.toast(`${d.behind} new commit${d.behind > 1 ? "s" : ""} available`, "ok");
-        else if (d.error) UI.toast(`update check failed: ${d.error}`, "err");
         else if (!d.git) UI.toast("git is not installed — auto-updates unavailable", "err");
         else if (!d.repo) UI.toast("not running from a git checkout — auto-updates unavailable", "err");
         else UI.toast("✓ You're up to date", "ok");
@@ -107,19 +109,30 @@ const Settings = {
     this.refreshUpdateStatus();
   },
 
-  async refreshUpdateStatus(force = false, data = null) {
+  async refreshUpdateStatus(force = false, data = undefined) {
     const ver = document.getElementById("set-app-version");
     const status = document.getElementById("set-update-status");
     const applyBtn = document.getElementById("btn-apply-update");
+    // An explicitly supplied result (including null after a failed check) is
+    // already the answer to this request; do not issue a second forced GET.
+    const hasData = arguments.length > 1;
     try {
-      const d = data || await API.get(`/api/update/check${force ? "?force=true" : ""}`);
+      const d = hasData ? data : await API.get(`/api/update/check${force ? "?force=true" : ""}`);
+      if (!d || typeof d !== "object" || Array.isArray(d)) {
+        status.textContent = "Update check unavailable.";
+        applyBtn.disabled = true;
+        return;
+      }
       const dirtyList = (paths, n = 3) => (paths || []).slice(0, n).join(", ") + ((paths || []).length > n ? "…" : "");
       const cur = d.current || {};
       const when = cur.date ? " · " + cur.date.replace("T", " ").slice(0, 16) : "";
       ver.textContent = cur.sha
         ? `${cur.sha} (${cur.source === "build" ? "build" : "dev"}${when})`
         : "unknown";
-      if (!d.git) {
+      if (d.ok === false) {
+        status.textContent = `Update check failed: ${d.error || "panel request failed"}`;
+        applyBtn.disabled = true;
+      } else if (!d.git) {
         status.textContent = "git is not installed — auto-updates are unavailable.";
         applyBtn.disabled = true;
       } else if (!d.repo) {
@@ -179,6 +192,12 @@ const Settings = {
   async save() {
     const P = PathHints.norm;
     const val = (id) => document.getElementById(id).value;
+    const energyPrice = nonNegativeNumber(val("set-energy-price"));
+    const energyOverhead = nonNegativeNumber(val("set-energy-overhead"));
+    if (energyPrice === null || energyOverhead === null) {
+      UI.toast("Energy price and overhead must be non-negative numbers", "err");
+      return;
+    }
     const body = {
       update_check_minutes: parseInt(document.getElementById("set-update-interval").value, 10) || 0,
       llama_server_exe: P(val("set-exe")),
@@ -191,8 +210,8 @@ const Settings = {
         tls_cert: P(val("set-tlscert")),
         tls_key: P(val("set-tlskey")),
       },
-      energy_price_eur_kwh: nonNegativeNumber(document.getElementById("set-energy-price").value),
-      energy_overhead_w: nonNegativeNumber(document.getElementById("set-energy-overhead").value),
+      energy_price_eur_kwh: energyPrice,
+      energy_overhead_w: energyOverhead,
     };
     if (this.llamaBackend) {
       // nested model: send the FULL object (last_check/pending preserved
@@ -209,6 +228,16 @@ const Settings = {
       // nested model: send the full object
       body.dashboard = { ...this.dashboard };
     }
+    const certConfigured = Boolean(body.panel.tls_cert);
+    const keyConfigured = Boolean(body.panel.tls_key);
+    if (certConfigured !== keyConfigured) {
+      UI.toast("TLS certificate and key must be configured together", "err");
+      return;
+    }
+    if (!UI.isLoopbackHost(body.panel.host) && !certConfigured) {
+      UI.toast("non-loopback panel binding requires a TLS certificate and key", "err");
+      return;
+    }
     try {
       const res = await API.post("/api/config", body);
       if (!res.ok) { UI.toast(res.error || "save failed", "err"); return; }
@@ -220,9 +249,7 @@ const Settings = {
         if (body.panel.token) localStorage.setItem("lm.panel.token", body.panel.token);
         else localStorage.removeItem("lm.panel.token");
       } catch (_) { /* private mode */ }
-      const host = body.panel.host.toLowerCase();
-      const loopback = host === "127.0.0.1" || host === "localhost" ||
-        host === "::1" || host.startsWith("127.");
+      const loopback = UI.isLoopbackHost(body.panel.host);
       if (!loopback && !body.panel.token) {
         UI.toast("panel listens on a non-loopback address without a token — "
                + "anyone who can reach the port can launch programs. Set a Panel token.",

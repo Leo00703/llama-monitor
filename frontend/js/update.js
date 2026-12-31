@@ -86,7 +86,11 @@ const Update = (() => {
 
   async function check(force = false) {
     try {
-      const data = API.expectObject(await API.get(`/api/update/check${force ? "?force=true" : ""}`));
+      const data = await API.get(`/api/update/check${force ? "?force=true" : ""}`);
+      // Keep an application-level error envelope: callers need its message,
+      // and treating it as a transport failure causes a second forced check.
+      if (data && data.ok === false) return data;
+      API.expectObject(data);
       maybeShow(data);
       return data;
     } catch (_) {

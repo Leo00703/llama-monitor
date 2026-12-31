@@ -56,6 +56,8 @@ const Dashboard = {
   },
 
   async refreshPresets() {
+    // Preset data may have changed underneath a visible command snapshot.
+    this.invalidatePreview();
     let data;
     try {
       data = API.expectObject(await API.get("/api/presets"));
@@ -95,6 +97,7 @@ const Dashboard = {
     // poll or a WS state push) — a transient hiccup at page-open then heals
     // without a manual reload; a genuinely empty list never re-fetches
     if (this.loadError) this.refreshPresets();
+    const previousSelected = this.selectedId;
     const up = state && (state.state === "running" || state.state === "external");
     const newId = up ? (state.preset_id || "") : "";
     const changed = newId !== this.runningId;
@@ -109,6 +112,7 @@ const Dashboard = {
       }
       this.renderPick(); // refreshes the "running" chip on/off
     }
+    if (previousSelected !== this.selectedId) this.invalidatePreview();
     this.renderRunningHint();
   },
 
@@ -144,8 +148,7 @@ const Dashboard = {
     a.href = `http://${host}:${info.port}/`;
     // when the server is bound to loopback but the panel is opened from
     // another device, the link cannot work — say so instead of a dead tab
-    const loopback = /^(127\.|\[?::1\]?|localhost$)/i;
-    a.title = (info.host && loopback.test(info.host) && !loopback.test(host))
+    a.title = (info.host && UI.isLoopbackHost(info.host) && !UI.isLoopbackHost(host))
       ? `llama-server is bound to ${info.host} — the chat UI is only reachable from the server's own machine`
       : "Open the built-in llama.cpp chat UI (Llama Chat) in a new tab";
   },
@@ -225,6 +228,7 @@ const Dashboard = {
   selectPreset(id) {
     if (id !== this.selectedId) {
       this.selectedId = id;
+      this.invalidatePreview();
       this.userPicked = true;
       this.renderPick();
       this.renderRunningHint();
@@ -254,7 +258,9 @@ const Dashboard = {
 
   /* Quote one argv element for the selected shell. Every element is quoted,
      including flags: quoting is removed by the shell and prevents a value
-     such as `--model;...` from becoming shell syntax. */
+     such as `--model;...` from becoming shell syntax. Windows has a second
+     argv parser after the shell, so unsafe quote/control characters are
+     refused rather than emitting a command with different semantics. */
   quoteArg(token, shell) {
     const s = String(token ?? "");
     if (s.includes("\0")) return null;
@@ -276,19 +282,46 @@ const Dashboard = {
       return `'${s.replace(/'/g, "'\"'\"'")}'`;
     }
     if (shell === "powershell") {
-      // Backtick is PowerShell's escape character; escape it first.
-      const escaped = s.replace(/`/g, "``")
-        .replace(/\$/g, "`$")
-        .replace(/"/g, '`"')
-        .replace(/\r/g, "`r")
-        .replace(/\n/g, "`n");
-      return `"${escaped}"`;
+      // Backtick is PowerShell's escape character; escape it before `$` so
+      // expansions cannot be introduced by the escaping itself. Embedded
+      // quotes and controls are refused: PowerShell's native-command binder
+      // and the Windows CRT argv parser do not share one safe escaping rule.
+      if (/[\x00-\x1f\x7f"]/.test(s)) return null;
+      const escaped = s.replace(/`/g, "``").replace(/\$/g, "`$");
+      // A trailing backslash run precedes the closing quote in the native
+      // Windows command line. Double it so that quote closes the argument.
+      const windows = escaped.replace(/\\+$/, (run) => run + run);
+      return `"${windows}"`;
     }
-    // cmd.exe expands %var% and !var! even inside double quotes, and has no
-    // universal interactive escaping for embedded quotes. Refuse those
+    // cmd.exe expands %var% and !var! even inside double quotes and gives
+    // several metacharacters special meaning around quotes. Refuse those
     // arguments instead of copying a command with different semantics.
-    if (/[%!"\r\n]/.test(s)) return null;
-    return `"${s}"`;
+    if (/[\x00-\x1f\x7f%!"^&|<>()]/.test(s)) return null;
+    const windows = s.replace(/\\+$/, (run) => run + run);
+    return `"${windows}"`;
+  },
+
+  setPreviewButtonLabel(label) {
+    const btn = document.getElementById("btn-preview");
+    if (!btn) return;
+    btn.setAttribute("aria-label", label);
+    const labelEl = btn.querySelector ? btn.querySelector(".btn-label") : null;
+    if (labelEl) labelEl.textContent = label;
+    else btn.textContent = label;
+  },
+
+  /** Invalidate the command snapshot as soon as its context changes. */
+  invalidatePreview() {
+    this.previewGeneration += 1;
+    this.lastPreview = null;
+    const pre = document.getElementById("flag-preview");
+    if (pre) {
+      pre.classList.add("hidden");
+      pre.textContent = "";
+    }
+    const toolbar = document.getElementById("preview-toolbar");
+    if (toolbar) toolbar.classList.add("hidden");
+    this.setPreviewButtonLabel("Preview launch command");
   },
 
   /** Rebuild the paste-ready command from the last preview.
@@ -297,17 +330,30 @@ const Dashboard = {
       paste leaves ONE pending command and a single Enter starts the server. */
   copyCommand() {
     const p = this.lastPreview;
-    if (!p || !p.exe) {
+    if (!p) {
+      UI.toast("no launch preview — preview it before copying", "err");
+      return;
+    }
+    if (p.presetId !== this.selectedId || p.generation !== this.previewGeneration) {
+      this.invalidatePreview();
+      UI.toast("launch preview is stale — preview it again before copying", "err");
+      return;
+    }
+    if (!p.exe) {
       UI.toast("llama-server executable not configured — nothing to copy", "err");
+      return;
+    }
+    if (!Array.isArray(p.args)) {
+      UI.toast("launch preview is invalid — preview it again", "err");
       return;
     }
     const shell = document.getElementById("cmd-shell").value || "cmd";
     const cont = this.SHELL_CONT[shell] || "\\";
-    const rawArgs = Array.isArray(p.args) ? p.args : [];
+    const rawArgs = p.args.slice();
     const exe = this.quoteArg(p.exe, shell);
     const args = rawArgs.map((t) => this.quoteArg(t, shell));
     if (exe === null || args.some((a) => a === null)) {
-      UI.toast(`this shell cannot safely represent every argument — choose bash or PowerShell`, "err");
+      UI.toast("this shell cannot safely represent every argument — choose another shell", "err");
       return;
     }
     // a flag = 1-2 dashes + a letter; a value like `-1` (dash + digit)
@@ -322,43 +368,60 @@ const Dashboard = {
       }
       lines.push(line);
     }
-    const text = lines.map((l, i) => (i < lines.length - 1 ? `${l} ${cont}` : l)).join("\r\n");
-    UI.copyText(text).then((ok) => UI.toast(
+    // POSIX shells consume LF; the Windows shells expect CRLF when pasted.
+    const eol = shell === "bash" ? "\n" : "\r\n";
+    const text = lines.map((l, i) => (i < lines.length - 1 ? `${l} ${cont}` : l)).join(eol);
+    return UI.copyText(text).then((ok) => UI.toast(
       ok ? `copied launch command (one flag per line, ${shell})` : "clipboard copy failed",
       ok ? "ok" : "err"));
   },
 
   async preview(force = false) {
-    const btn = document.getElementById("btn-preview");
     const pre = document.getElementById("flag-preview");
     const toolbar = document.getElementById("preview-toolbar");
-    // toggle off: just hide (a re-show re-fetches, so the command stays fresh)
-    if (!pre.classList.contains("hidden") && !force) {
+    // A visible but invalidated preview is a refresh request, not a toggle-off.
+    if (!pre.classList.contains("hidden") && !force && this.lastPreview) {
       pre.classList.add("hidden");
-      toolbar.classList.add("hidden");
-      btn.textContent = "Preview launch command";
-      return;
+      this.invalidatePreview();
+      return null;
     }
+    this.invalidatePreview();
     if (!this.selectedId) {
+      pre.classList.add("hidden");
       UI.toast("select a preset first", "err");
-      return;
+      return null;
     }
+    const presetId = this.selectedId;
+    const generation = this.previewGeneration;
+    UI.clearBanner(document.getElementById("launch-banner"));
     try {
-      const res = await API.post(`/api/presets/${this.selectedId}/preview`);
+      const res = await API.post(`/api/presets/${presetId}/preview`);
+      if (!res || typeof res !== "object" || Array.isArray(res)) {
+        throw new Error("panel returned an invalid launch preview");
+      }
+      if (res.ok === false) throw new Error(res.error || "preview failed");
+      // A slower response for an older request or preset must not resurrect
+      // a command that the user has already moved away from.
+      if (generation !== this.previewGeneration || presetId !== this.selectedId) return null;
+      if (!Array.isArray(res.args)) throw new Error("panel returned an invalid launch preview");
       pre.textContent = res.args.map(UI.quoteForDisplay).join(" ") || "(no flags)";
       pre.classList.remove("hidden");
       toolbar.classList.toggle("hidden", !res.exe);
-      this.lastPreview = { exe: res.exe, args: res.args };
-      btn.textContent = "Hide launch command";
+      this.lastPreview = { presetId, generation, exe: res.exe, args: res.args.slice() };
+      this.setPreviewButtonLabel("Hide launch command");
       if (res.errors && res.errors.length) {
         UI.banner(document.getElementById("launch-banner"), "err", res.errors);
       } else if (res.warnings && res.warnings.length) {
         UI.banner(document.getElementById("launch-banner"), "warn", res.warnings);
-      } else {
-        UI.clearBanner(document.getElementById("launch-banner"));
       }
+      return res;
     } catch (e) {
+      if (generation !== this.previewGeneration || presetId !== this.selectedId) return null;
+      pre.classList.add("hidden");
+      toolbar.classList.add("hidden");
+      this.lastPreview = null;
       UI.toast(`preview failed: ${e}`, "err");
+      return null;
     }
   },
 
@@ -376,6 +439,7 @@ const Dashboard = {
   },
 
   lastPreview: null,
+  previewGeneration: 0,
 };
 
 /* ---------------------------------------------------------------- */

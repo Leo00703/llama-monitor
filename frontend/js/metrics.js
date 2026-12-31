@@ -19,10 +19,26 @@ const Metrics = (() => {
 
   const $ = (id) => document.getElementById(id);
   const finite = (value) => {
-    if (value === null || value === undefined || value === "") return null;
+    // Do not let JS coercion turn booleans, arrays, or whitespace into data.
+    // Numeric strings remain useful for older/local telemetry producers.
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (typeof value !== "string" || !value.trim()) return null;
     const n = Number(value);
     return Number.isFinite(n) ? n : null;
   };
+
+  function normalizeSlots(input) {
+    if (!Array.isArray(input)) return [];
+    return input.filter((s) => s && typeof s === "object" && !Array.isArray(s))
+      .map((s) => ({
+        ...s,
+        id: finite(s.id),
+        n_ctx: finite(s.n_ctx),
+        used: finite(s.used),
+        busy: s.busy === true,
+        speculative: s.speculative === true,
+      }));
+  }
 
   const ICONS = {
     temp: '<svg class="micon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 14.76V4a2 2 0 0 0-4 0v10.76a4 4 0 1 0 4 0z"/></svg>',
@@ -275,7 +291,7 @@ const Metrics = (() => {
 
   function updateGpus(input) {
     const gpus = (Array.isArray(input) ? input : []).filter(
-      (g) => g && typeof g === "object" && finite(g.index) != null);
+      (g) => g && typeof g === "object" && !Array.isArray(g) && finite(g.index) != null);
     lastGpus = gpus;
     const gpuKey = gpus.map((g) => Math.round(finite(g.index))).sort((a, b) => a - b).join(",");
     if (gpuKey !== lastGpuKey) {
@@ -362,13 +378,12 @@ const Metrics = (() => {
     nums.textContent = ctxTotal > 0
       ? `${ctxUsed.toLocaleString()} / ${ctxTotal.toLocaleString()} · ${pct.toFixed(0)}%`
       : "—";
-    const slots = Array.isArray(inf.slots) ? inf.slots : [];
+    const slots = normalizeSlots(inf.slots);
     for (const s of slots) {
-      if (!s || typeof s !== "object") continue;
-      const id = finite(s.id) ?? 0;
-      const nCtx = Math.max(0, finite(s.n_ctx) || 0);
-      const used = Math.max(0, finite(s.used) || 0);
-      const busy = s.busy === true;
+      const id = s.id ?? 0;
+      const nCtx = Math.max(0, s.n_ctx || 0);
+      const used = Math.max(0, s.used || 0);
+      const busy = s.busy;
       const spct = nCtx > 0 ? Math.min(100, Math.max(0, (used / nCtx) * 100)) : 0;
       const row = document.createElement("div");
       row.className = "slot-item";
@@ -471,7 +486,7 @@ const Metrics = (() => {
       const genTps = finite(inf.gen_tps);
       promptEl.textContent = promptTps == null ? "—" : promptTps.toFixed(1);
       genEl.textContent = genTps == null ? "—" : genTps.toFixed(1);
-      const slots = Array.isArray(inf.slots) ? inf.slots : [];
+      const slots = normalizeSlots(inf.slots);
       const busy = slots.some((s) => s.busy);
       if (data.preset_slots != null && inf.n_slots && inf.n_slots !== data.preset_slots) {
         // The preset's slot setting is not what the running server has —

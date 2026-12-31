@@ -12,11 +12,12 @@ What that means in practice:
 - **Local by default.** New installs bind to `127.0.0.1:8000` — the panel is
   only reachable from the machine it runs on. `llama-server` is also bound to
   `127.0.0.1` by default.
-- **Opt-in exposure, with a gate.** To reach the panel over the LAN / Tailscale
-  you set `panel.host` to `0.0.0.0`. In that case you should set a **panel
-  token**: every API, proxy and WebSocket request must then carry it. Binding a
-  non-loopback address **without** a token is allowed but loudly warned — it is
-  your choice, and it opens the door.
+- **Opt-in exposure, with transport and access gates.** To reach the panel over
+  the LAN / Tailscale you set `panel.host` to `0.0.0.0` and configure both
+  `panel.tls_cert` and `panel.tls_key`; plaintext non-loopback binding is
+  refused. You should also set a **panel token**: every API, proxy and
+  WebSocket request must then carry it. Binding without a token is still
+  loudly warned because it opens the door.
 - **Host / Origin guard, even without a token.** Host and `Origin` /
   `Sec-Fetch-Site` headers are checked on every API, proxy and WebSocket
   request, which blocks DNS rebinding, CSRF and cross-site log streaming.
@@ -26,8 +27,12 @@ What that means in practice:
   ones. An open (no-token) LAN caller never sees it and must supply its own
   `Authorization` header. The panel never forwards the panel token to
   `llama-server`.
-- **Optional TLS.** Set `panel.tls_cert` / `panel.tls_key` to serve over HTTPS
-  (also required to install the PWA over LAN / Tailscale).
+- **TLS for remote transport.** Set `panel.tls_cert` / `panel.tls_key` to serve
+  over HTTPS. The pair is required for non-loopback binding and for PWA installs
+  over LAN / Tailscale; plaintext is refused when TLS is configured. The tray
+  verifies system CAs by default and never disables certificate checks;
+  `LLAMA_MONITOR_TLS_CA` is an explicit opt-in for a private CA or self-signed
+  certificate bundle, and token-bearing requests ignore environment proxies.
 - **Hardened update paths.** The panel self-update is `git merge --ff-only`
   (it never rewrites local work); the llama.cpp updater verifies every download
   against its declared size and the sha256 GitHub publishes for the asset (plus
@@ -59,8 +64,9 @@ disclosure.
 
 ### Not considered vulnerabilities
 
-- A panel you deliberately bound to a non-loopback address **without** a token
-  — that is the documented open-door option, warned at startup.
+- A panel you deliberately bound to a non-loopback address with valid TLS but
+  **without** a token — the open-door option is still warned at startup, while
+  plaintext non-loopback binding is refused.
 - Anything requiring you to hand someone physical/admin access to the machine
   already running the panel.
 - A `llama-server` you started yourself (outside the panel) on a public address.

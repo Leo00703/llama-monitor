@@ -12,6 +12,8 @@ const BE_POLL_MAX_ERRORS = 5;
 
 const Backend = {
   data: null,       // last GET /api/backend/versions
+  _reqSeq: 0,       // response-ordering token for overlapping refreshes
+  _applySeq: 0,     // invalidates a dismissed apply request's late response
   pickOpen: false,
   downloading: false,
   applying: false,
@@ -91,9 +93,15 @@ const Backend = {
   /* ------------------------------------------------------------ data */
 
   async refresh(force = false) {
+    const my = ++this._reqSeq;
     try {
-      this.data = API.expectObject(await API.get("/api/backend/versions"));
+      const data = API.expectObject(await API.get("/api/backend/versions"));
+      // A slower, older response must not overwrite a newer refresh or render
+      // stale release/download state over it.
+      if (my !== this._reqSeq) return this.data;
+      this.data = data;
     } catch (e) {
+      if (my !== this._reqSeq) return this.data;
       if (force) UI.toast(`backend update check failed: ${e}`, "err");
       return this.data;
     }
@@ -437,6 +445,14 @@ const Backend = {
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   },
 
+  // A timed-out dialog may be dismissed without aborting the backend task.
+  // Restart only when reconciliation is actually stopped; ordinary progress
+  // dismissal already has a live interval and must not reset its budget.
+  resumePollAfterDismiss(tag) {
+    if (!this.downloading || this.downloadTag !== tag || this.pollTimer) return;
+    this.startPoll(tag);
+  },
+
   async pollDownload(tag, generation) {
     if (generation !== this.pollGeneration || this.pollInFlight != null) return;
     const active = this.downloading && this.downloadTag === tag;
@@ -457,11 +473,17 @@ const Backend = {
             status: "Still running. You can close this dialog — the card keeps reporting the download and the build shows up in 'Update llama.cpp' when it is ready.",
             spinner: false,
             okLabel: "Close",
-            onDone: () => { this.closeModal(); this.refresh(); },
+            onDone: () => {
+              this.closeModal(true);
+              this.resumePollAfterDismiss(tag);
+              this.refresh();
+            },
           });
         } else {
-          this.downloading = false;
-          this.downloadTag = "";
+          // Dismissal is not completion: keep reconciling in the background
+          // instead of forgetting a task that may still be running.
+          UI.toast(`${tag} is still downloading — reconciliation will continue`, "warn");
+          this.resumePollAfterDismiss(tag);
           this.refresh();
         }
         return;
@@ -539,10 +561,12 @@ const Backend = {
 
   async startApply(dir, tag) {
     this.closeModal();
+    const my = ++this._applySeq;
     this.openModal({ kind: "progress", title: `Updating to ${tag}…`, status: "stopping the server, installing the build", okLabel: "" });
     this.applying = true;
     try {
       const res = await API.post("/api/backend/apply", { dir }, 300000);
+      if (my !== this._applySeq) return;
       if (!res.ok) {
         this.modalFail(res.error || "update failed");
         return;
@@ -562,9 +586,9 @@ const Backend = {
       });
       this.refresh();
     } catch (e) {
-      this.modalFail(`update failed: ${e}`);
+      if (my === this._applySeq) this.modalFail(`update failed: ${e}`);
     } finally {
-      this.applying = false;
+      if (my === this._applySeq) this.applying = false;
     }
   },
 
@@ -762,12 +786,20 @@ const Backend = {
 
   modalCancel() {
     const wasDownloading = this.downloading;
-    const preserveTask = this.modalKind === "progress";
+    const wasApplying = this.applying;
+    // Only a download has a reconciliation poll to preserve. Apply progress
+    // is a single request; dismissing it must not leave `applying` stuck on.
+    const preserveTask = this.modalKind === "progress"
+      && wasDownloading && Boolean(this.downloadTag);
+    const resumeTag = preserveTask ? this.downloadTag : "";
     this.modalOnDone = null;
     this.closeModal(preserveTask);
-    // Closing mid-download is a UI dismissal only — the backend task keeps
-    // running and its generation-scoped poll continues in the background.
-    if (wasDownloading) this.refresh();
+    if (wasDownloading) {
+      this.refresh();
+      if (preserveTask && resumeTag) this.resumePollAfterDismiss(resumeTag);
+    } else if (wasApplying) {
+      this.refresh();
+    }
   },
 
   closeModal(preserveTask = false) {
@@ -775,6 +807,7 @@ const Backend = {
     this.modalOpen = false;
     this.modalKind = "";
     if (!preserveTask) {
+      this._applySeq += 1;
       this.downloading = false;
       this.applying = false;
       this.downloadTag = "";

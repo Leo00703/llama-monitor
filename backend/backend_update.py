@@ -847,6 +847,7 @@ async def download_file(asset: dict, dest: Path,
 # Shared archive limits; CUDA companions need headroom over their compressed size.
 _TAR_MAX_MEMBERS = 10_000
 _TAR_MAX_EXTRACTED_BYTES = 4 * 1024**3
+_MAX_ARCHIVE_PATH_DEPTH = 128
 
 
 def _archive_path(name: str, *, link: bool = False) -> PureWindowsPath:
@@ -855,11 +856,18 @@ def _archive_path(name: str, *, link: bool = False) -> PureWindowsPath:
         raise UpdateError(f"unsafe archive {label} {name!r}: empty or invalid path")
     # Tar and ZIP both need POSIX and Windows path forms checked on every host.
     path = PureWindowsPath(name)
+    if len(path.parts) > _MAX_ARCHIVE_PATH_DEPTH:
+        raise UpdateError(f"unsafe archive {label} {name!r}: path is too deep")
     if name.startswith(("/", "\\")) or path.drive or path.root:
         raise UpdateError(f"unsafe archive {label} {name!r}: absolute path")
-    if ".." in path.parts or any(PureWindowsPath(part).drive for part in path.parts):
+    if any(PureWindowsPath(part).drive for part in path.parts):
         raise UpdateError(
-            f"unsafe archive {label} {name!r}: parent traversal or drive-qualified path")
+            f"unsafe archive {label} {name!r}: drive-qualified path")
+    if not link and ".." in path.parts:
+        raise UpdateError(
+            f"unsafe archive {label} {name!r}: parent traversal")
+    # Relative link targets may contain ``..`` when their resolved destination
+    # stays inside the extraction root; callers perform that containment check.
     return path
 
 
@@ -894,11 +902,14 @@ def _cleanup_staging(staging: Path) -> None:
 
 def _verify_extracted_tree(root: Path) -> None:
     """Check the fresh tree without following links and bound its real size."""
+    root = _require_directory(root)
     total_size = 0
-    inodes: set[tuple[int, int]] = set()
+    file_ids: set[tuple] = set()
 
-    def visit(directory: Path) -> None:
+    def visit(directory: Path, depth: int = 0) -> None:
         nonlocal total_size
+        if depth > _MAX_ARCHIVE_PATH_DEPTH:
+            raise UpdateError("extracted directory tree is too deep")
         with os.scandir(directory) as entries:
             for entry in entries:
                 path = Path(entry.path)
@@ -914,11 +925,19 @@ def _verify_extracted_tree(root: Path) -> None:
                 if not _is_within(root, path):
                     raise UpdateError("extracted member escapes destination")
                 if stat.S_ISDIR(st.st_mode):
-                    visit(path)
+                    visit(path, depth + 1)
                 elif stat.S_ISREG(st.st_mode):
-                    key = (st.st_dev, st.st_ino)
-                    if key not in inodes:
-                        inodes.add(key)
+                    # Windows can report (0, 0) for every file. Only deduplicate
+                    # hard links when both IDs are meaningful; otherwise use the
+                    # directory-entry path as a conservative, no-follow identity.
+                    dev = getattr(st, "st_dev", 0)
+                    ino = getattr(st, "st_ino", 0)
+                    if dev and ino:
+                        key: tuple = ("inode", dev, ino)
+                    else:
+                        key = ("path", os.path.normcase(os.path.abspath(path)))
+                    if key not in file_ids:
+                        file_ids.add(key)
                         total_size += st.st_size
                         if total_size > _TAR_MAX_EXTRACTED_BYTES:
                             raise UpdateError(
@@ -929,7 +948,10 @@ def _verify_extracted_tree(root: Path) -> None:
     visit(root)
 
 
-def _merge_entry(src: Path, dst: Path, *, apply: bool = True) -> None:
+def _merge_entry(src: Path, dst: Path, *, apply: bool = True,
+                 depth: int = 0) -> None:
+    if depth > _MAX_ARCHIVE_PATH_DEPTH:
+        raise UpdateError("destination directory tree is too deep")
     src_st = src.lstat()
     _require_directory(dst.parent)
     try:
@@ -947,7 +969,7 @@ def _merge_entry(src: Path, dst: Path, *, apply: bool = True) -> None:
         with os.scandir(src) as entries:
             children = [Path(entry.path) for entry in entries]
         for child in children:
-            _merge_entry(child, dst / child.name, apply=apply)
+            _merge_entry(child, dst / child.name, apply=apply, depth=depth + 1)
         if apply:
             src.rmdir()
         return
@@ -958,8 +980,143 @@ def _merge_entry(src: Path, dst: Path, *, apply: bool = True) -> None:
         os.replace(src, dst)
 
 
+def _validate_merge_links(staging: Path, dest: Path) -> None:
+    """Resolve archive symlinks in the final, merged destination tree.
+
+    A link can look contained in the fresh staging tree but still escape when
+    its target names a symlink that already exists in ``dest``.  Resolve the
+    link through a no-follow view of both trees before changing either one.
+    """
+    links: list[tuple[tuple[str, ...], str]] = []
+    step_budget = [10_000]
+
+    def collect(directory: Path, prefix: tuple[str, ...] = (),
+                depth: int = 0) -> None:
+        if depth > _MAX_ARCHIVE_PATH_DEPTH:
+            raise UpdateError("extracted directory tree is too deep")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                parts = prefix + (entry.name,)
+                if _is_link_or_reparse(st):
+                    if not stat.S_ISLNK(st.st_mode):
+                        raise UpdateError("extracted reparse point is not supported")
+                    links.append((parts, os.readlink(entry.path)))
+                elif stat.S_ISDIR(st.st_mode):
+                    collect(Path(entry.path), parts, depth + 1)
+
+    def lstat_at(root: Path, parts: tuple[str, ...]):
+        # Never ask lstat() to walk through a link: doing so would make the
+        # validation itself follow an untrusted destination symlink.
+        current = root
+        for index, part in enumerate(parts):
+            current = current / part
+            try:
+                st = current.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise UpdateError("destination path is unavailable") from exc
+            if index + 1 < len(parts):
+                if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                    raise UpdateError(
+                        "refusing to resolve through a non-directory destination ancestor")
+        return st
+
+    def node_at(root: Path, parts: tuple[str, ...], st):
+        if _is_link_or_reparse(st):
+            if not stat.S_ISLNK(st.st_mode):
+                raise UpdateError("destination reparse point is not supported")
+            try:
+                return "symlink", os.readlink(root.joinpath(*parts))
+            except OSError as exc:
+                raise UpdateError("destination link is unavailable") from exc
+        if stat.S_ISDIR(st.st_mode):
+            return "dir", ""
+        if stat.S_ISREG(st.st_mode):
+            return "file", ""
+        return "other", ""
+
+    def final_node(parts: tuple[str, ...]):
+        src_st = lstat_at(staging, parts)
+        dst_st = lstat_at(dest, parts)
+        if src_st is None:
+            if dst_st is None:
+                return None
+            return node_at(dest, parts, dst_st)
+        if dst_st is None:
+            return node_at(staging, parts, src_st)
+        src_dir = stat.S_ISDIR(src_st.st_mode) and not _is_link_or_reparse(src_st)
+        dst_dir = stat.S_ISDIR(dst_st.st_mode) and not _is_link_or_reparse(dst_st)
+        if src_dir and dst_dir:
+            return "dir", ""
+        if src_dir or dst_dir:
+            raise UpdateError("refusing to merge over a non-directory destination")
+        # A non-directory source replaces the destination entry itself; it
+        # never follows a destination symlink at that final component.
+        return node_at(staging, parts, src_st)
+
+    def target_parts(target: str) -> list[str]:
+        if not isinstance(target, str) or not target or "\x00" in target:
+            raise UpdateError("unsafe archive or destination link target")
+        pure = PureWindowsPath(target)
+        if target.startswith(("/", "\\")) or pure.drive or pure.root:
+            raise UpdateError("unsafe link target: absolute path")
+        parts = [part for part in re.split(r"[/\\]", target)
+                 if part not in ("", ".")]
+        if any(PureWindowsPath(part).drive for part in parts):
+            raise UpdateError("unsafe link target: drive-qualified path")
+        return parts
+
+    def resolve(parts: list[str],
+                active: frozenset[tuple[str, ...]] = frozenset()) -> tuple[str, ...]:
+        pending = list(parts)
+        resolved: list[str] = []
+        while pending:
+            step_budget[0] -= 1
+            if step_budget[0] < 0:
+                raise UpdateError("link target resolution is too complex")
+            part = pending.pop(0)
+            if part == "..":
+                if not resolved:
+                    raise UpdateError("link target escapes destination")
+                resolved.pop()
+                continue
+            resolved.append(part)
+            prefix = tuple(resolved)
+            node = final_node(prefix)
+            if node is None:
+                # A missing directory cannot contain a later symlink. Keep
+                # walking lexically so a following ``..`` is still handled.
+                continue
+            kind, target = node
+            if kind == "symlink":
+                if prefix in active or len(active) >= 128:
+                    raise UpdateError("link target contains a symlink cycle or is too deep")
+                # Resolve the target as a separate path with this link active.
+                # Once it returns, the link is no longer active for the
+                # remaining components, so finite repeated links are allowed.
+                target_path = resolve(
+                    list(prefix[:-1]) + target_parts(target), active | {prefix})
+                resolved = list(target_path)
+                continue
+            if kind != "dir" and pending:
+                raise UpdateError("link target traverses a non-directory")
+        return tuple(resolved)
+
+    staging = _require_directory(staging)
+    dest = _require_directory(dest)
+    collect(staging)
+    # Bound total work as well as recursion depth: nested targets can otherwise
+    # expand exponentially even when no individual cycle is present.
+    step_budget[0] = max(10_000, len(links) * 100)
+    for parts, target in links:
+        resolve(list(parts[:-1]) + target_parts(target))
+
+
 def _merge_staging(staging: Path, dest: Path) -> None:
     _require_directory(dest)
+    _validate_merge_links(staging, dest)
     with os.scandir(staging) as entries:
         sources = [Path(entry.path) for entry in entries]
     for src in sources:
@@ -976,39 +1133,81 @@ def _tar_path(name: str, member: tarfile.TarInfo, *, link: bool = False) -> Pure
     return _archive_path(name, link=link)
 
 
+def _tar_is_sparse(member: tarfile.TarInfo) -> bool:
+    pax = getattr(member, "pax_headers", None) or {}
+    pax_keys = (
+        key.decode("ascii", "ignore") if isinstance(key, bytes) else str(key)
+        for key in pax
+    )
+    return (
+        member.type == tarfile.GNUTYPE_SPARSE
+        or getattr(member, "sparse", None) is not None
+        or any(key.startswith("GNU.sparse.") for key in pax_keys)
+    )
+
+
 def _validate_tar_member(member: tarfile.TarInfo, dest: Path) -> None:
     path = _tar_path(member.name, member)
+    if _tar_is_sparse(member):
+        raise UpdateError(f"unsafe tar member {member.name!r}: sparse members are not supported")
     if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
         raise UpdateError(f"unsafe tar member {member.name!r}: unsupported file type")
     if not path.parts and not member.isdir():
         raise UpdateError(f"unsafe tar member {member.name!r}: invalid path")
+    if isinstance(member.size, bool) or not isinstance(member.size, int) or member.size < 0:
+        raise UpdateError(f"unsafe tar member {member.name!r}: invalid size")
     if member.issym() or member.islnk():
         target = _tar_path(member.linkname, member, link=True)
-        if not target.parts:
+        if not target.parts and not member.issym():
             raise UpdateError(f"unsafe tar link target {member.linkname!r}: invalid path")
-    # Validate with the standard filter before writing anything as well as
-    # during extraction, so its destination/link checks run up front.
-    try:
-        tarfile.data_filter(member, str(dest))
-    except (tarfile.TarError, OSError, ValueError) as exc:
-        raise UpdateError(f"unsafe tar member {member.name!r}: {exc}") from exc
+        if member.issym():
+            target_path = dest.joinpath(*path.parent.parts, *target.parts)
+        else:
+            # Tar hard-link targets are archive-root relative, unlike symlink
+            # targets, which are relative to the link's parent directory.
+            target_path = dest.joinpath(*target.parts)
+        if not _is_within(dest, target_path):
+            raise UpdateError(f"unsafe tar link target {member.linkname!r}: escapes destination")
+    # When the standard filter is available, run it before writing anything as
+    # well as during extraction. The manual fallback below performs the same
+    # path and link checks without requiring data_filter on older Python.
+    filter_func = getattr(tarfile, "data_filter", None)
+    if callable(filter_func):
+        try:
+            filter_func(member, str(dest))
+        except (tarfile.TarError, OSError, ValueError) as exc:
+            raise UpdateError(f"unsafe tar member {member.name!r}: {exc}") from exc
 
 
 def _tar_members(t: tarfile.TarFile, dest: Path) -> list[tarfile.TarInfo]:
     members: list[tarfile.TarInfo] = []
     total_size = 0
+    seen: dict[str, str] = {}
     for member in t:
         if len(members) >= _TAR_MAX_MEMBERS:
             raise UpdateError(f"tar archive has more than {_TAR_MAX_MEMBERS} members")
         _validate_tar_member(member, dest)
-        if not isinstance(member.size, int) or member.size < 0:
-            raise UpdateError(f"unsafe tar member {member.name!r}: invalid size")
-        # Declared sizes also bound sparse files before they are written.
+        path = _archive_path(member.name)
+        kind = ("dir" if member.isdir() else
+                "link" if member.issym() or member.islnk() else "file")
+        key = os.path.normcase("/".join(path.parts)) if path.parts else "."
+        previous = seen.get(key)
+        if previous is not None and (previous != "dir" or kind != "dir"):
+            raise UpdateError(f"duplicate or conflicting TAR member {member.name!r}")
+        seen[key] = kind
+        # Declared sizes also bound extraction before any file is written.
         total_size += member.size
         if total_size > _TAR_MAX_EXTRACTED_BYTES:
             raise UpdateError(
                 f"tar archive exceeds {_TAR_MAX_EXTRACTED_BYTES} bytes of extracted data")
         members.append(member)
+    non_dirs = {key for key, kind in seen.items() if kind != "dir"}
+    for key in seen:
+        parts = key.split("/")
+        for end in range(1, len(parts)):
+            if "/".join(parts[:end]) in non_dirs:
+                raise UpdateError(
+                    f"TAR member {key!r} traverses a non-directory archive member")
     return members
 
 
@@ -1093,16 +1292,128 @@ def _extract_zip(z: zipfile.ZipFile, infos: list[zipfile.ZipInfo],
             raise UpdateError(f"ZIP member {info.filename!r} has a size mismatch")
 
 
+def _tar_target(root: Path, member: tarfile.TarInfo) -> Path:
+    path = _tar_path(member.name, member)
+    if not path.parts:
+        if member.isdir():
+            return root
+        raise UpdateError(f"unsafe tar member {member.name!r}: invalid path")
+    target = root.joinpath(*path.parts)
+    if not _is_within(root, target):
+        raise UpdateError(f"unsafe tar member {member.name!r}: escapes destination")
+    return target
+
+
+def _open_new_file(path: Path):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _extract_tar_manual(t: tarfile.TarFile, members: list[tarfile.TarInfo],
+                        staging: Path) -> None:
+    """Bounded extraction for Python without tarfile.data_filter.
+
+    Regular files and directories are written first, then links. Every path is
+    checked with lstat()/no-follow opens, and sparse members were rejected by
+    _tar_members before this function is called. There is deliberately no
+    unfiltered extractall fallback.
+    """
+    total_size = 0
+
+    def make_directory(member: tarfile.TarInfo) -> None:
+        _require_directory(_tar_target(staging, member), create=True)
+
+    def make_file(member: tarfile.TarInfo) -> None:
+        nonlocal total_size
+        target = _tar_target(staging, member)
+        _require_directory(target.parent, create=True)
+        written = 0
+        try:
+            source = t.extractfile(member)
+            if source is None:
+                raise UpdateError(f"tar member {member.name!r} has no file data")
+            with source:
+                with _open_new_file(target) as out:
+                    while True:
+                        chunk = source.read(_DOWNLOAD_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        if written + len(chunk) > member.size:
+                            raise UpdateError(
+                                f"tar member {member.name!r} exceeds its declared size")
+                        if total_size + len(chunk) > _TAR_MAX_EXTRACTED_BYTES:
+                            raise UpdateError("tar archive exceeds the extracted-size limit")
+                        out.write(chunk)
+                        written += len(chunk)
+                        total_size += len(chunk)
+        except UpdateError:
+            raise
+        except (OSError, tarfile.TarError, ValueError) as exc:
+            raise UpdateError(f"could not extract tar member {member.name!r}: {exc}") from exc
+        if written != member.size:
+            raise UpdateError(f"tar member {member.name!r} has a size mismatch")
+        mode = member.mode if isinstance(member.mode, int) and member.mode >= 0 else 0o644
+        mode = (mode & 0o755) | 0o600
+        if not mode & 0o100:
+            mode &= ~0o111
+        with contextlib.suppress(OSError):
+            if os.chmod in os.supports_follow_symlinks:
+                os.chmod(target, mode, follow_symlinks=False)
+            else:
+                os.chmod(target, mode)
+
+    def make_link(member: tarfile.TarInfo) -> None:
+        target = _tar_target(staging, member)
+        _require_directory(target.parent, create=True)
+        link_path = _tar_path(member.linkname, member, link=True)
+        try:
+            if member.issym():
+                member_path = _tar_path(member.name, member)
+                link_target = staging.joinpath(
+                    *member_path.parent.parts, *link_path.parts)
+                if not _is_within(staging, link_target):
+                    raise UpdateError(
+                        f"unsafe tar link target {member.linkname!r}: escapes destination")
+                os.symlink(member.linkname, target)
+            else:
+                source = staging.joinpath(*link_path.parts)
+                if not _is_within(staging, source):
+                    raise UpdateError(
+                        f"unsafe tar hard link {member.name!r}: target escapes destination")
+                _require_directory(source.parent)
+                source_st = source.lstat()
+                if _is_link_or_reparse(source_st) or not stat.S_ISREG(source_st.st_mode):
+                    raise UpdateError(
+                        f"unsafe tar hard link {member.name!r}: target is not a regular file")
+                os.link(source, target, follow_symlinks=False)
+        except UpdateError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise UpdateError(f"could not create tar link {member.name!r}: {exc}") from exc
+
+    # Links are deferred so forward hard links have their target available and
+    # a link cannot redirect a regular-file write during this pass.
+    for member in members:
+        if member.isdir():
+            make_directory(member)
+        elif member.isreg():
+            make_file(member)
+    for member in members:
+        if member.issym() or member.islnk():
+            make_link(member)
+
+
 def extract_archive(archive: Path, dest: Path) -> None:
     is_zip = archive.suffix == ".zip"
     is_tar = archive.name.endswith(".tar.gz")
     if not is_zip and not is_tar:
         raise UpdateError(f"unsupported archive: {archive.name}")
-    if is_tar and (not hasattr(tarfile, "data_filter")
-                   or not callable(tarfile.data_filter)):
-        # Capability, not version: patched 3.10/3.11 backports the filter.
-        # Never fall back to an unfiltered extractall when it is unavailable.
-        raise UpdateError("refusing tar extraction: tarfile.data_filter is unavailable")
     verified, staging = _fresh_destination(dest)
     try:
         if is_zip:
@@ -1112,10 +1423,22 @@ def extract_archive(archive: Path, dest: Path) -> None:
         else:
             with tarfile.open(archive, "r:gz") as t:
                 members = _tar_members(t, staging)
-                t.extractall(staging, members=members, filter="data")
+                filter_func = getattr(tarfile, "data_filter", None)
+                if callable(filter_func):
+                    # Defer links just as in the manual extractor: hard links
+                    # may refer to a regular file later in the archive, and a
+                    # link must not redirect a subsequent regular-file write.
+                    ordered = [m for m in members if m.isdir() or m.isreg()]
+                    ordered += [m for m in members if m.issym() or m.islnk()]
+                    t.extractall(staging, members=ordered, filter=filter_func)
+                else:
+                    # Capability, not version: patched 3.10/3.11 backports the
+                    # filter. Older interpreters use the bounded manual path;
+                    # never fall back to an unfiltered extractall.
+                    _extract_tar_manual(t, members, staging)
         _verify_extracted_tree(staging)
         _merge_staging(staging, verified)
-    except (zipfile.BadZipFile, tarfile.TarError, RuntimeError) as exc:
+    except (zipfile.BadZipFile, tarfile.TarError, RuntimeError, OSError, KeyError) as exc:
         raise UpdateError(f"could not safely extract archive: {exc}") from exc
     finally:
         _cleanup_staging(staging)

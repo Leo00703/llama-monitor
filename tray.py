@@ -332,11 +332,21 @@ def panel_url(config: AppConfig) -> str:
     return f"{scheme}://{host}:{config.panel.port}"
 
 
-def _panel_verify(url: str) -> bool:
-    # Use the default CA verification for HTTPS. There is no self-signed or
-    # pinned-certificate opt-in in PanelSettings; an untrusted certificate
-    # must fail the request instead of silently disabling verification.
-    return True
+TLS_CA_ENV = "LLAMA_MONITOR_TLS_CA"
+
+
+def _panel_verify(url: str):
+    """Return httpx's verify setting without ever disabling TLS checks.
+
+    System CAs are the default.  ``LLAMA_MONITOR_TLS_CA`` is an explicit
+    opt-in for a private CA or a self-signed certificate PEM; it is passed to
+    httpx as a CA bundle, never as ``verify=False``.  Environment proxies are
+    disabled separately on every token-bearing request.
+    """
+    if not url.lower().startswith("https:"):
+        return True
+    ca = os.environ.get(TLS_CA_ENV, "").strip()
+    return str(Path(ca).expanduser()) if ca else True
 
 
 # the tray authenticates with the token from the on-disk config (#92)
@@ -523,7 +533,7 @@ def wait_health(url: str, timeout: float) -> bool:
         try:
             if _panel_get(url, "/api/health", 2.0).json().get("ok"):
                 return True
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, OSError, ValueError):
             pass
         time.sleep(0.4)
     return False
@@ -594,7 +604,7 @@ def poll_loop(config: AppConfig, icon: pystray.Icon) -> None:
                 _server_port = state.get("server_port")
                 _router = bool(state.get("router"))
                 fails = 0
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, OSError, ValueError):
             # (#146) silence forever was a lying zombie: after ~20 s of dead
             # polls say so explicitly instead of freezing the last state.
             fails += 1
@@ -626,7 +636,7 @@ def _refresh_presets(base: str) -> None:
     global _presets_cache
     try:
         items = _panel_get(base, "/api/presets", 3.0).json().get("presets")
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, OSError, ValueError):
         return
     if isinstance(items, list):
         _presets_cache = [
@@ -643,7 +653,7 @@ def _refresh_router(base: str) -> None:
     global _router_loaded
     try:
         data = _panel_get(base, "/api/router/models", 3.0).json().get("data")
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, OSError, ValueError):
         return
     if isinstance(data, list):
         _router_loaded = sum(
@@ -729,7 +739,7 @@ def _server_action(path: str, preset_id: str = "", timeout: float = 120.0) -> No
                               json={"args": [], "preset_id": preset_id},
                               timeout=timeout)
             _report_action(res)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, OSError, ValueError) as exc:
             log.exception("server control failed")
             _notify("Action failed",
                     f"{exc} — the action may still be in progress; check the panel")
@@ -1074,7 +1084,7 @@ def run_tray(restarting: bool = False) -> int:
         while time.time() < deadline:
             try:
                 _panel_get(url, "/api/health", 1.0)
-            except httpx.HTTPError:
+            except (httpx.HTTPError, OSError, ValueError):
                 break
             time.sleep(0.5)
 
@@ -1091,7 +1101,7 @@ def run_tray(restarting: bool = False) -> int:
 
     try:
         initial = _panel_get(url, "/api/state", 3.0).json()
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, OSError, ValueError):
         initial = {"state": "stopped"}
     # active_preset_id is folded into /api/state (#106 O6: the tray must never
     # GET /api/config) — same read as the poller (#153).

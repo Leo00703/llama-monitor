@@ -152,7 +152,10 @@ def _check_now() -> dict[str, Any]:
         "latest": None,
         "behind": 0,
         "ahead": 0,
-        "dirty": False,
+        # Unknown until `git status` succeeds; never claim a clean tree on an
+        # earlier Git error. Null is falsy for the existing frontend, while
+        # the error/ok fields keep apply fail-closed.
+        "dirty": None,
         "commits": [],
         "error": None,
         "checked_at": time.time(),
@@ -279,7 +282,7 @@ def check(force: bool = False) -> dict[str, Any]:
             data = {
                 "ok": False, "git": True, "repo": False, "origin": "",
                 "current": current_version(), "latest": None, "behind": 0,
-                "ahead": 0, "dirty": False, "dirty_paths": [], "commits": [],
+                "ahead": 0, "dirty": None, "dirty_paths": [], "commits": [],
                 "error": str(exc), "checked_at": time.time(),
             }
         with _lock:

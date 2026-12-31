@@ -11,15 +11,16 @@ on:
 permissions:
   contents: read
 
-# Do not let an older push build publish its exe after a newer push for this
-# ref. PR and manual runs use unique groups so they cannot cancel a push build.
-concurrency:
-  group: build-exe-${{ github.event_name == 'push' && github.ref || github.run_id }}
-  cancel-in-progress: true
+# Build cancellation is job-scoped. Publishing uses a separate serialized,
+# non-canceling group plus source-SHA checks, so an in-flight commit/push is
+# never canceled merely because a newer push arrived.
 
 jobs:
   build-exe:
     runs-on: windows-latest
+    concurrency:
+      group: build-exe-${{ github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     permissions:
       contents: read
     outputs:
@@ -108,12 +109,22 @@ jobs:
         if: steps.skip.outputs.skip != 'true'
         run: .\dist\llama-monitor.exe --smoke
 
+      - name: Record source revision for artifact
+        if: steps.skip.outputs.skip != 'true'
+        shell: bash
+        run: |
+          printf '%s\n' "$GITHUB_SHA" > dist/source-sha.txt
+
       - name: Upload artifact
         if: steps.skip.outputs.skip != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: llama-monitor
-          path: dist/llama-monitor.exe
+          # The name and sidecar both bind the binary to the exact source
+          # revision; the publish job verifies the sidecar before using it.
+          name: llama-monitor-${{ github.sha }}
+          path: |
+            dist/llama-monitor.exe
+            dist/source-sha.txt
 
   publish-exe:
     # Only a main-branch push can publish. PR and manual builds never run
@@ -124,39 +135,65 @@ jobs:
       needs['build-exe'].outputs.skip != 'true'
     needs: build-exe
     runs-on: windows-latest
+    concurrency:
+      group: publish-exe-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 1
-          persist-credentials: true
+          # Do not leave a write credential in git config for later steps.
+          persist-credentials: false
 
       - name: Download built exe
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: llama-monitor
+          name: llama-monitor-${{ github.sha }}
           path: dist
 
       - name: Commit refreshed exe to the repo root (so `git pull` ships it)
         shell: bash
+        env:
+          # Only this publishing step receives the write token. The credential
+          # helper is process-scoped and is never written to git config.
+          GH_TOKEN: ${{ github.token }}
         run: |
+          source_sha="$GITHUB_SHA"
+          artifact_sha=$(tr -d '\r\n' < dist/source-sha.txt)
+          if [ "$artifact_sha" != "$source_sha" ]; then
+            echo "::error::artifact source SHA does not match this run"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$source_sha" ]; then
+            echo "::error::publish checkout does not match the source SHA"
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          empty_gitconfig="$RUNNER_TEMP/empty-gitconfig"
+          : > "$empty_gitconfig"
+          git_auth() {
+            GIT_CONFIG_GLOBAL="$empty_gitconfig" GIT_CONFIG_NOSYSTEM=1 \
+              git -c credential.helper= -c credential.helper='!f() { echo "username=x-access-token"; echo "password=$GH_TOKEN"; }; f' "$@"
+          }
           new_sha=$(sha256sum dist/llama-monitor.exe | cut -d' ' -f1)
-          # (#151) main routinely moves during the minutes-long build (every
-          # push triggers a refresh; PyInstaller output is not byte-stable),
-          # so a bare push gets rejected: a red badge on a healthy commit and
-          # a stale shipped exe. Re-align onto the current main tip before
-          # EVERY attempt — our commit only replaces the exe blob, so
-          # resetting to the tip and re-committing from dist/ is a conflict-
-          # free rebase for a shallow (fetch-depth: 1) checkout, and the
-          # sha-compare against the NEW tip also catches "main already ships
-          # this exact exe".
+          # (#151, #225) Never rebase an old artifact onto a newer source
+          # revision. If main moved while this run built, skip this publish;
+          # the run for the new source revision owns the next exe refresh.
+          # A push rejection is retried only while main is still this run's
+          # source SHA, so cancellation races cannot publish a stale binary.
           pushed=0
           for attempt in 1 2 3 4 5; do
-            git fetch --depth 1 origin main
-            git reset --hard FETCH_HEAD
+            git_auth fetch --depth 1 origin main
+            current_sha=$(git rev-parse FETCH_HEAD)
+            if [ "$current_sha" != "$source_sha" ]; then
+              echo "::notice::source revision is no longer main; skipping stale exe publish"
+              exit 0
+            fi
+            git reset --hard "$source_sha"
             old_sha=$(git show HEAD:llama-monitor.exe 2>/dev/null | sha256sum | cut -d' ' -f1 || true)
             if [ "$new_sha" = "$old_sha" ]; then
               echo "::notice::main already ships this exact exe build — nothing to commit"
@@ -166,11 +203,11 @@ jobs:
             cp dist/llama-monitor.exe llama-monitor.exe
             git add llama-monitor.exe
             git commit -m "Build: refresh bundled tray exe"
-            if git push origin HEAD:main; then
+            if git_auth push origin HEAD:main; then
               pushed=1
               break
             fi
-            echo "push rejected (main moved during the build) — re-aligning, attempt $attempt/5"
+            echo "push rejected (main moved during the build) — re-checking source SHA, attempt $attempt/5"
             sleep $((attempt * 5))
           done
           if [ "$pushed" != 1 ]; then
@@ -197,5 +234,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: llama-monitor-mac
+          name: llama-monitor-mac-${{ github.sha }}
           path: dist/llama-monitor.app

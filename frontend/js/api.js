@@ -163,6 +163,39 @@ const API = {
     let delay = 1500; // backoff after repeated failures (server down, device sleep)
     let openedAt = 0;
 
+    // A 1008 can mean that the token was rotated or rejected. Let the normal
+    // REST 401 path ask for a replacement credential, then reconnect only
+    // when the stored credential changes; never retry a known-bad token in a
+    // tight loop. The timer also notices a token saved from Settings later.
+    function retryWithCredential(rejectedToken) {
+      if (closed) return;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (panelToken() !== rejectedToken) {
+        delay = 1500;
+        timer = setTimeout(open, 0);
+        return;
+      }
+      timer = setTimeout(() => retryWithCredential(rejectedToken), delay);
+      delay = Math.min(delay * 2, 30000);
+    }
+
+    function refreshCredential() {
+      if (typeof refreshState === "function") return refreshState();
+      // Standalone embedders may not load the app shell's REST state poller.
+      // Offer the same credential-entry escape hatch without changing the
+      // normal app path (which already handles 401 and prompt dismissal).
+      if (typeof window !== "undefined" && typeof window.prompt === "function") {
+        const typed = window.prompt("The panel rejected this WebSocket credential.\n\nEnter a new panel token, or close this dialog:");
+        if (typed !== null) {
+          try {
+            if (typed.trim()) localStorage.setItem(TOKEN_KEY, typed.trim());
+            else localStorage.removeItem(TOKEN_KEY);
+          } catch (_) { /* private mode */ }
+        }
+      }
+      return null;
+    }
+
     function open() {
       if (closed) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -183,11 +216,17 @@ const API = {
           // accept-then-close loops must not get a fresh 1.5 s delay each time.
           if (openedAt && Date.now() - openedAt >= 5000) delay = 1500;
           // 1008 is an authentication/origin rejection, not a transient
-          // network failure. Retrying with the same credential would storm
-          // the server and could keep a revoked socket alive.
+          // network failure. Use the REST credential prompt and wait for a
+          // changed token rather than permanently disabling the socket or
+          // retrying the same rejected credential indefinitely.
           if (event.code === 1008) {
-            closed = true;
-            if (typeof refreshState === "function") refreshState();
+            if (timer) { clearTimeout(timer); timer = null; }
+            try {
+              Promise.resolve(refreshCredential())
+                .then(() => retryWithCredential(tok), () => retryWithCredential(tok));
+            } catch (_) {
+              retryWithCredential(tok);
+            }
             return;
           }
           timer = setTimeout(open, delay);

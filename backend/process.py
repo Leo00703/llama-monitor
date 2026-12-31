@@ -8,6 +8,7 @@ import collections
 import contextlib
 import copy
 import logging
+import math
 import os
 import re
 import signal
@@ -191,6 +192,7 @@ class LlamaServerManager:
         # directly — the socket probe can miss it (and must not be the only
         # clue, so a foreign process can never be substituted for it).
         self._external_pid: Optional[int] = None
+        self._external_create_time: Optional[float] = None
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -258,14 +260,23 @@ class LlamaServerManager:
             # (the #187 socket-table resolution lives in _find_external_server,
             # which _detect_external already runs off the loop) — stays inline.
             pid = await asyncio.to_thread(self._pid_on_port, port)
+            if pid is None:
+                # psutil can miss a listener on macOS/Windows. Fall back to
+                # the process scan, restricted to the requested port, before
+                # spawning a duplicate that is guaranteed to fail to bind.
+                found = await asyncio.to_thread(self._find_external_server, port)
+                if found is not None:
+                    pid = found[0]
             if pid is not None:
                 # If the occupant is a llama-server on exactly that port, adopt
                 # it as an external server (the user can Stop it from the
                 # panel); otherwise refuse (#68).
-                if self._llama_server_port(pid) is not None:
+                create_time = self._process_create_time(pid)
+                if self._llama_server_port(pid) is not None and create_time is not None:
                     self._state = ServerState.EXTERNAL
                     self._port = port
                     self._external_pid = pid
+                    self._external_create_time = create_time
                     self._preset_id = None
                     self._launch_args = []
                     self._launch_snapshot = None
@@ -322,6 +333,7 @@ class LlamaServerManager:
             self._launch_args = list(args)
             self._port = port
             self._external_pid = None
+            self._external_create_time = None
             snapshot = copy.deepcopy(launch) if launch is not None else {}
             # The argv is authoritative for connection details. Semantic
             # preset fields can be edited or have flags dropped by --help;
@@ -363,6 +375,7 @@ class LlamaServerManager:
                 self._proc = None
                 self._port = None
                 self._external_pid = None
+                self._external_create_time = None
                 self._preset_id = None
                 self._launch_snapshot = None
                 if survivors:
@@ -387,18 +400,41 @@ class LlamaServerManager:
             # No child process: maybe an external server occupies the port
             # (current_port() — the port it was detected/adopted on, #68).
             port = self.current_port() or self._get_config().default_server_port
-            # (#95) Prefer the pid adopted at detect/start time: the socket
-            # probe can miss the owner (psutil sometimes reports its status
-            # neither LISTEN nor a known state). Re-validate it first — the
-            # pid may meanwhile have died or been reused by another process.
             pid = self._external_pid
-            if pid is not None and not (psutil.pid_exists(pid)
-                                        and self._llama_server_port(pid) is not None):
-                pid = None
-            if pid is None:
-                # full-system scan off the loop (#106 O5)
-                pid = await asyncio.to_thread(self._pid_on_port, port)
+            create_time = self._external_create_time
+            identity_changed = False
             if pid is not None:
+                if not psutil.pid_exists(pid) or not self._process_matches(pid, create_time):
+                    # The adopted process exited or its PID was reused. Never
+                    # fall through to a socket scan and kill a replacement.
+                    identity_changed = True
+                elif self._llama_server_port(pid) is None:
+                    identity_changed = True
+            if identity_changed:
+                owner = await asyncio.to_thread(self._pid_on_port, port)
+                if owner is not None:
+                    msg = (f"external server identity changed for pid {pid}; "
+                           "refusing to stop the current port owner")
+                    self._publish_log(f"[panel] {msg}")
+                    self._error = msg
+                    self._publish_state()
+                    return {"ok": False, "error": msg, "state": self._state.value}
+                pid = None
+                create_time = None
+            elif pid is None:
+                # Full-system scan off the loop (#106 O5), used only when no
+                # adopted identity exists. Capture its creation time before
+                # any signal is sent so PID reuse cannot redirect the kill.
+                pid = await asyncio.to_thread(self._pid_on_port, port)
+                create_time = self._process_create_time(pid) if pid is not None else None
+            if pid is not None:
+                if create_time is None or not self._process_matches(pid, create_time):
+                    msg = (f"external server identity could not be verified for pid {pid}; "
+                           "refusing to stop it")
+                    self._publish_log(f"[panel] {msg}")
+                    self._error = msg
+                    self._publish_state()
+                    return {"ok": False, "error": msg, "state": self._state.value}
                 if self._llama_server_port(pid) is None:
                     # (#95) The panel may only kill llama-server — never
                     # whatever else happens to own the port.
@@ -408,28 +444,36 @@ class LlamaServerManager:
                     self._publish_state()
                     return {"ok": False, "error": msg}
                 self._publish_log(f"[panel] stopping external server (pid {pid})")
+                # Revalidate immediately before the signal, then wait by
+                # identity: a reused PID is already gone for our purposes and
+                # must never be killed by the escalation path.
+                if not self._process_matches(pid, create_time):
+                    msg = f"external server pid {pid} changed before stop; refusing to signal it"
+                    self._error = msg
+                    self._publish_log(f"[panel] {msg}")
+                    self._publish_state()
+                    return {"ok": False, "error": msg, "state": self._state.value}
                 self._terminate_pid(pid)
-                if not await self._await_gone([pid], STOP_TIMEOUT):
-                    self._publish_log("[panel] external server did not exit, killing")
-                    self._kill_pids([pid])
-                # _await_gone is True once the pid has EXITED. The result used
-                # to be negated here, so a clean stop was reported as "refused
-                # to stop" (state ERROR) and a real survivor as STOPPED.
-                gone = await self._await_gone([pid], KILL_TIMEOUT)
-                self._port = None
-                self._external_pid = None
-                self._preset_id = None
-                self._launch_snapshot = None
+                gone = await self._await_identity_gone(pid, create_time, STOP_TIMEOUT)
                 if not gone:
-                    # (#108) A survivor still owns the port — say so instead
-                    # of claiming a stop that did not happen.
+                    self._publish_log("[panel] external server did not exit, killing")
+                    if self._process_matches(pid, create_time):
+                        self._kill_pids([pid])
+                    gone = await self._await_identity_gone(pid, create_time, KILL_TIMEOUT)
+                if not gone:
+                    # Keep the verified identity so a retry cannot target a
+                    # replacement process after this one eventually exits.
                     self._state = ServerState.ERROR
-                    self._error = (
-                        f"external server (pid {pid}) refused to stop")
+                    self._error = f"external server (pid {pid}) refused to stop"
                     self._publish_log(f"[panel] {self._error}")
                     self._publish_state()
                     return {"ok": False, "error": self._error,
                             "state": self._state.value}
+                self._port = None
+                self._external_pid = None
+                self._external_create_time = None
+                self._preset_id = None
+                self._launch_snapshot = None
                 self._state = ServerState.STOPPED
                 self._error = ""
                 self._publish_log("[panel] external server stopped")
@@ -438,6 +482,7 @@ class LlamaServerManager:
 
             self._port = None
             self._external_pid = None
+            self._external_create_time = None
             self._preset_id = None
             self._launch_snapshot = None
             self._state = ServerState.STOPPED
@@ -599,9 +644,17 @@ class LlamaServerManager:
         found = await asyncio.to_thread(self._find_external_server)
         if found is not None:
             pid, port = found
+            create_time = self._process_create_time(pid)
+            if create_time is None:
+                self._publish_log("[panel] external server exited during detection")
+                return
             self._state = ServerState.EXTERNAL
             self._port = port
             self._external_pid = pid
+            self._external_create_time = create_time
+            self._preset_id = None
+            self._launch_args = []
+            self._launch_snapshot = None
             self._error = f"port {port} is occupied by pid {pid} (not started by this panel)"
             self._publish_log(f"[panel] detected external server on port {port} (pid {pid})")
             return
@@ -615,9 +668,17 @@ class LlamaServerManager:
                     f"[panel] port {port} is held by {self._process_name(pid)} "
                     f"(pid {pid}) — not a llama-server, not adopting it")
                 return
+            create_time = self._process_create_time(pid)
+            if create_time is None:
+                self._publish_log("[panel] external server exited during detection")
+                return
             self._state = ServerState.EXTERNAL
             self._port = port
             self._external_pid = pid
+            self._external_create_time = create_time
+            self._preset_id = None
+            self._launch_args = []
+            self._launch_snapshot = None
             self._error = f"port {port} is occupied by pid {pid} (not started by this panel)"
             self._publish_log(f"[panel] detected external server on port {port} (pid {pid})")
 
@@ -732,6 +793,7 @@ class LlamaServerManager:
             return
         self._port = None
         self._external_pid = None
+        self._external_create_time = None
         self._preset_id = None
         self._launch_snapshot = None
         if self._stop_requested or code in (0, None):
@@ -828,6 +890,35 @@ class LlamaServerManager:
         """True when every pid in the snapshot exited within timeout."""
         deadline = asyncio.get_running_loop().time() + timeout
         while self._alive(pids):
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.1)
+        return True
+
+    @staticmethod
+    def _process_create_time(pid: int) -> Optional[float]:
+        try:
+            return float(psutil.Process(pid).create_time())
+        except (psutil.Error, OSError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _process_matches(pid: int, create_time: Optional[float]) -> bool:
+        """Whether `pid` still names the process originally inspected."""
+        if create_time is None:
+            return False
+        try:
+            return math.isclose(
+                psutil.Process(pid).create_time(), create_time,
+                rel_tol=0.0, abs_tol=0.001)
+        except (psutil.Error, OSError, TypeError, ValueError):
+            return False
+
+    async def _await_identity_gone(self, pid: int, create_time: float,
+                                   timeout: float) -> bool:
+        """Wait for the original process, never a reused PID."""
+        deadline = asyncio.get_running_loop().time() + timeout
+        while self._process_matches(pid, create_time):
             if asyncio.get_running_loop().time() >= deadline:
                 return False
             await asyncio.sleep(0.1)
@@ -954,8 +1045,8 @@ class LlamaServerManager:
         return None
 
     @classmethod
-    def _find_external_server(cls) -> Optional[tuple[int, int]]:
-        """(pid, port) of a running llama-server not started by this panel, or None."""
+    def _find_external_server(cls, requested_port: Optional[int] = None) -> Optional[tuple[int, int]]:
+        """(pid, port) of a running llama-server, optionally on one port."""
         for p in psutil.process_iter(["name"]):
             try:
                 name = (p.info.get("name") or "").lower()
@@ -973,6 +1064,8 @@ class LlamaServerManager:
                 port = cls._cmdline_port(p.pid)
                 if not port:
                     port = cls._listening_port(p.pid) or 9931
+                if requested_port is not None and port != requested_port:
+                    continue
                 return p.pid, port
             except (psutil.Error, OSError):
                 continue

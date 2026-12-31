@@ -72,10 +72,42 @@ const UI = {
     return ok;
   },
 
-  /** "8,16" -> [8,16] (tolerant) */
+  /** Exact loopback host test; never treat a hostname with a loopback
+      prefix/suffix as loopback. Bracketed IPv6 literals are accepted. */
+  isLoopbackHost(host) {
+    if (typeof host !== "string") return false;
+    let h = host.trim().toLowerCase();
+    if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
+    if (h === "localhost") return true;
+    const ipv4Loopback = (value) => {
+      const parts = value.split(".");
+      return parts.length === 4 && parts[0] === "127"
+        && parts.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+    };
+    if (!h.includes(":")) return ipv4Loopback(h);
+    try {
+      // The URL parser canonicalizes IPv6 (including ::ffff:a.b.c.d) and
+      // rejects malformed literals instead of trusting a string prefix.
+      const canonical = new URL(`http://[${h}]/`).hostname.slice(1, -1);
+      if (canonical === "::1") return true;
+      const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical);
+      if (!mapped) return false;
+      const high = parseInt(mapped[1], 16);
+      const low = parseInt(mapped[2], 16);
+      return ipv4Loopback(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+    } catch (_) {
+      return false;
+    }
+  },
+
+  /** "8,16" -> [8,16]; entries that are not integer literals are ignored. */
   parseIntList(raw) {
-    if (!raw || !raw.trim()) return [];
-    return raw.split(",").map((x) => x.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n));
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    return raw.split(",")
+      .map((x) => x.trim())
+      .filter((x) => /^[+-]?\d+$/.test(x))
+      .map(Number)
+      .filter((n) => Number.isSafeInteger(n));
   },
 
   intOrEmpty(v) {
