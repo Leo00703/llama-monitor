@@ -15,8 +15,10 @@ const Generation = {
   // 0.949999988079071 — display (and compare) a cleaned 4-significant-digit
   // form. Integers pass through untouched.
   cleanNum(v) {
+    if (v === null || v === undefined || v === "") return "";
     const n = Number(v);
-    if (!Number.isFinite(n) || Number.isInteger(n)) return v;
+    if (!Number.isFinite(n)) return "";
+    if (Number.isInteger(n)) return n;
     return parseFloat(n.toPrecision(4));
   },
 
@@ -92,7 +94,7 @@ const Generation = {
   async load() {
     let data;
     try {
-      data = await API.get("/api/generation/defaults");
+      data = API.expectObject(await API.get("/api/generation/defaults"));
     } catch (e) {
       UI.toast(`failed to load generation defaults: ${e}`, "err");
       return;
@@ -217,7 +219,7 @@ const Generation = {
       if (type === "num" || type === "int") {
         if (el.value === "") { out[key] = null; continue; }
         const n = Number(el.value);
-        if (Number.isNaN(n)) { out[key] = null; continue; }
+        if (!Number.isFinite(n)) { out[key] = null; continue; }
         v = type === "int" ? Math.trunc(n) : n;
       } else if (type.startsWith("sel:")) {
         if (el.value === "") { out[key] = null; continue; } // saved value matched no option (#130 clear rule)

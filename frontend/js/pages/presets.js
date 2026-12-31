@@ -388,7 +388,7 @@ const Presets = {
   async load() {
     let data;
     try {
-      data = await API.get("/api/presets");
+      data = API.expectObject(await API.get("/api/presets"));
     } catch (e) {
       UI.toast(`failed to load presets: ${e}`, "err");
       return;
@@ -457,7 +457,7 @@ const Presets = {
         // never refills it) and emitted verbatim it dies the launch (-b 0). Omit the
         // key: applyDefaults + Pydantic defaults fill it instead.
         const n = type === "float0" ? parseFloat(el.value) : parseInt(el.value, 10);
-        if (Number.isNaN(n)) continue;
+        if (!Number.isFinite(n)) continue;
         v = n;
       } else v = el.value;
       this.setPath(launch, path, v);

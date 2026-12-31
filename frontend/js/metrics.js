@@ -12,12 +12,17 @@ const Metrics = (() => {
   const hist = { cpu: [], ram: [] };
   const gpuHist = {};
   const gpuEls = {};
-  let lastGpuCount = -1;
+  let lastGpuKey = null;
   let lastSeq = 0;
   let mode = "graph";
   let lastGpus = [];
 
   const $ = (id) => document.getElementById(id);
+  const finite = (value) => {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
 
   const ICONS = {
     temp: '<svg class="micon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 14.76V4a2 2 0 0 0-4 0v10.76a4 4 0 1 0 4 0z"/></svg>',
@@ -26,9 +31,10 @@ const Metrics = (() => {
 
   // usage traffic light: < 80% ok, < 95% warn, >= 95% hot (both modes)
   function usageClass(pct) {
-    if (pct == null || Number.isNaN(pct)) return "";
-    if (pct >= 95) return "v-hot";
-    if (pct >= 80) return "v-warn";
+    const n = finite(pct);
+    if (n == null) return "";
+    if (n >= 95) return "v-hot";
+    if (n >= 80) return "v-warn";
     return "v-ok";
   }
 
@@ -41,10 +47,12 @@ const Metrics = (() => {
 
   function setBar(fill, pct) {
     if (!fill) return;
-    fill.style.width = `${Math.min(100, Math.max(0, pct || 0)).toFixed(1)}%`;
+    const n = finite(pct);
+    const value = n == null ? 0 : n;
+    fill.style.width = `${Math.min(100, Math.max(0, value)).toFixed(1)}%`;
     fill.classList.remove("v-warn", "v-hot");
-    if (pct >= 95) fill.classList.add("v-hot");
-    else if (pct >= 80) fill.classList.add("v-warn");
+    if (value >= 95) fill.classList.add("v-hot");
+    else if (value >= 80) fill.classList.add("v-warn");
   }
 
   function footItem(html, muted = false) {
@@ -52,7 +60,8 @@ const Metrics = (() => {
   }
 
   function push(arr, v) {
-    if (v === undefined || Number.isNaN(v)) v = null;
+    const n = finite(v);
+    v = n == null ? null : n;
     if (v === null) {
       // hold the last value flat until a new one is parsed: the graph stays
       // uniform with no data gaps (leading nulls stay null — nothing yet)
@@ -82,9 +91,9 @@ const Metrics = (() => {
     if (values.length < 2) return;
 
     const nums = [];
-    values.forEach((v) => { if (v != null) nums.push(v); });
+    values.forEach((v) => { const n = finite(v); if (n != null) nums.push(n); });
     if (nums.length < 2) return;
-    const max = opts.max != null ? opts.max : Math.max(...nums, 0.001);
+    const max = finite(opts.max) ?? Math.max(...nums, 0.001);
     const span = max || 1;
     const stepX = w / (HISTORY - 1);
     const x0 = w - (values.length - 1) * stepX;
@@ -111,11 +120,12 @@ const Metrics = (() => {
     const runs = [];
     let run = [];
     values.forEach((v, i) => {
-      if (v == null) {
+      const n = finite(v);
+      if (n == null) {
         if (run.length) runs.push(run);
         run = [];
       } else {
-        run.push([i, v]);
+        run.push([i, n]);
       }
     });
     if (run.length) runs.push(run);
@@ -234,21 +244,28 @@ const Metrics = (() => {
   }
 
   function renderGpuFoot(g) {
-    const els = gpuEls[Math.round(g.index)];
+    const index = finite(g.index);
+    if (index == null) return;
+    const els = gpuEls[Math.round(index)];
     if (!els) return;
-    const temp = g.temperature_c != null
-      ? footItem(`${ICONS.temp}${g.temperature_c.toFixed(0)} °C`)
-      : footItem(`${ICONS.temp}—`, true);
-    const power = g.power_w != null
-      ? footItem(`${ICONS.power}${g.power_w.toFixed(0)}${g.power_limit_w ? ` / ${g.power_limit_w.toFixed(0)}` : ""} W`)
-      : footItem(`${ICONS.power}—`, true);
+    const tempC = finite(g.temperature_c);
+    const powerW = finite(g.power_w);
+    const powerLimit = finite(g.power_limit_w);
+    const temp = tempC == null
+      ? footItem(`${ICONS.temp}—`, true)
+      : footItem(`${ICONS.temp}${tempC.toFixed(0)} °C`);
+    const power = powerW == null
+      ? footItem(`${ICONS.power}—`, true)
+      : footItem(`${ICONS.power}${powerW.toFixed(0)}${powerLimit ? ` / ${powerLimit.toFixed(0)}` : ""} W`);
     let vram = "";
     if (mode === "graph") {
+      const totalMb = finite(g.vram_total_mb);
+      const usedMb = finite(g.vram_used_mb);
       // A3: graphs-mode foot = temp (left) + VRAM (center) + power (right)
-      if (g.vram_total_mb && g.vram_used_mb != null) {
-        vram = footItem(`${(g.vram_used_mb / 1024).toFixed(1)} / ${(g.vram_total_mb / 1024).toFixed(1)} GB`);
-      } else if (g.vram_total_mb) {
-        vram = footItem(`— / ${(g.vram_total_mb / 1024).toFixed(1)} GB`, true); // (#137) [N/A] VRAM
+      if (totalMb > 0 && usedMb != null) {
+        vram = footItem(`${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GB`);
+      } else if (totalMb > 0) {
+        vram = footItem(`— / ${(totalMb / 1024).toFixed(1)} GB`, true); // (#137) [N/A] VRAM
       } else {
         vram = footItem("—", true);
       }
@@ -256,43 +273,48 @@ const Metrics = (() => {
     els.foot.innerHTML = `${temp}${vram}${power}`;
   }
 
-  function updateGpus(gpus) {
+  function updateGpus(input) {
+    const gpus = (Array.isArray(input) ? input : []).filter(
+      (g) => g && typeof g === "object" && finite(g.index) != null);
     lastGpus = gpus;
-    if (gpus.length !== lastGpuCount) {
-      lastGpuCount = gpus.length;
+    const gpuKey = gpus.map((g) => Math.round(finite(g.index))).sort((a, b) => a - b).join(",");
+    if (gpuKey !== lastGpuKey) {
+      lastGpuKey = gpuKey;
       buildGpuCards(gpus);
     }
     for (const g of gpus) {
-      const i = Math.round(g.index);
+      const i = Math.round(finite(g.index));
       const els = gpuEls[i];
       const h = gpuHist[i];
       if (!els || !h) continue;
-      push(h.util, g.util_percent);
+      const utilValue = finite(g.util_percent);
+      push(h.util, utilValue);
       if (mode === "graph") {
         drawSpark(els.spark, h.util, { max: 100, topPad: bleedTopPad(els.card), grid: true });
       }
-      if (g.name) els.name.textContent = g.name;
-      const util = g.util_percent == null ? null : g.util_percent.toFixed(0);
+      if (g.name) els.name.textContent = String(g.name);
+      const util = utilValue == null ? null : utilValue.toFixed(0);
 
       if (mode === "bar") {
         // util % is a small secondary value next to the model name
         els.util.hidden = true;
-        els.utilInline.hidden = !util;
-        els.utilInline.textContent = util != null ? `${util}%` : "";
+        els.utilInline.hidden = util == null;
+        els.utilInline.textContent = util == null ? "" : `${util}%`;
         // the VRAM bar is the centerpiece: values + % above it
-        if (g.vram_total_mb) {
-          const tot = g.vram_total_mb / 1024;
+        const totalMb = finite(g.vram_total_mb);
+        const usedMb = finite(g.vram_used_mb);
+        if (totalMb > 0) {
+          const tot = totalMb / 1024;
           // (#137) [N/A] VRAM = unmeasured, NOT an idle GPU — show "—" like
           // the util field does, never "0.0 / X GB" with a 0 % bar.
           // (#78) used can momentarily exceed total (driver accounting) and
           // bad data must never turn into 1e308% — render "—" instead
-          const ratio = g.vram_used_mb == null ? null : g.vram_used_mb / g.vram_total_mb;
-          const pct = Number.isFinite(ratio)
-            ? Math.min(100, Math.max(0, Math.round(ratio * 100)))
-            : null;
+          const ratio = usedMb == null ? null : usedMb / totalMb;
+          const pct = ratio == null || !Number.isFinite(ratio)
+            ? null : Math.min(100, Math.max(0, Math.round(ratio * 100)));
           els.nums.style.display = "";
           els.barMain.textContent =
-            `${g.vram_used_mb == null ? "—" : (g.vram_used_mb / 1024).toFixed(1)} / ${tot.toFixed(1)} GB`;
+            `${usedMb == null ? "—" : (usedMb / 1024).toFixed(1)} / ${tot.toFixed(1)} GB`;
           els.barPct.textContent = pct == null ? "—" : `${pct}%`;
           setUsage(els.barPct, pct);
           setBar(els.barFill, pct);
@@ -302,9 +324,9 @@ const Metrics = (() => {
         }
       } else {
         els.utilInline.hidden = true;
-        els.util.hidden = !util;
-        els.util.textContent = util != null ? `${util}%` : "—";
-        setUsage(els.util, g.util_percent);
+        els.util.hidden = util == null;
+        els.util.textContent = util == null ? "—" : `${util}%`;
+        setUsage(els.util, utilValue);
         els.nums.style.display = "none";
       }
       renderGpuFoot(g);
@@ -324,32 +346,46 @@ const Metrics = (() => {
     const nums = $("ctx-detail");
     const fill = $("ctx-fill");
     if (!list || !nums || !fill) return;
+    list.textContent = "";
     if (!inf || !inf.ok) {
-      list.innerHTML = "";
       nums.textContent = "—";
       fill.style.width = "0%";
       fill.classList.remove("v-warn");
       return;
     }
-    const pct = inf.ctx_total ? (inf.ctx_used / inf.ctx_total) * 100 : 0;
+    const ctxTotal = finite(inf.ctx_total) || 0;
+    const ctxUsed = finite(inf.ctx_used) || 0;
+    const pct = ctxTotal > 0 ? Math.min(100, Math.max(0, (ctxUsed / ctxTotal) * 100)) : 0;
     fill.style.width = `${pct.toFixed(1)}%`;
     // context is capacity, not health: neutral, warn at >= 95%
     fill.classList.toggle("v-warn", pct >= 95);
-    nums.textContent = inf.ctx_total
-      ? `${inf.ctx_used.toLocaleString()} / ${inf.ctx_total.toLocaleString()} · ${pct.toFixed(0)}%`
+    nums.textContent = ctxTotal > 0
+      ? `${ctxUsed.toLocaleString()} / ${ctxTotal.toLocaleString()} · ${pct.toFixed(0)}%`
       : "—";
-    list.innerHTML = "";
-    for (const s of inf.slots) {
-      const spct = s.n_ctx ? Math.min(100, (s.used / s.n_ctx) * 100) : 0;
+    const slots = Array.isArray(inf.slots) ? inf.slots : [];
+    for (const s of slots) {
+      if (!s || typeof s !== "object") continue;
+      const id = finite(s.id) ?? 0;
+      const nCtx = Math.max(0, finite(s.n_ctx) || 0);
+      const used = Math.max(0, finite(s.used) || 0);
+      const busy = s.busy === true;
+      const spct = nCtx > 0 ? Math.min(100, Math.max(0, (used / nCtx) * 100)) : 0;
       const row = document.createElement("div");
       row.className = "slot-item";
-      row.innerHTML = `
-        <span class="slot-id">slot ${s.id}${s.speculative ? " ·spec" : ""}</span>
-        <div class="slot-track"><div class="slot-fill${s.busy ? "" : " idle"}"></div></div>
-        <span class="slot-nums">${s.busy ? `${s.used.toLocaleString()} / ${s.n_ctx.toLocaleString()}` : "idle"}</span>`;
-      const slotFill = row.querySelector(".slot-fill");
+      const idEl = document.createElement("span");
+      idEl.className = "slot-id";
+      idEl.textContent = `slot ${id}${s.speculative === true ? " ·spec" : ""}`;
+      const track = document.createElement("div");
+      track.className = "slot-track";
+      const slotFill = document.createElement("div");
+      slotFill.className = `slot-fill${busy ? "" : " idle"}`;
+      track.appendChild(slotFill);
+      const numsEl = document.createElement("span");
+      numsEl.className = "slot-nums";
+      numsEl.textContent = busy ? `${used.toLocaleString()} / ${nCtx.toLocaleString()}` : "idle";
+      row.append(idEl, track, numsEl);
       slotFill.style.width = `${spct.toFixed(1)}%`;
-      if (s.busy) slotFill.style.background = ctxColor(spct);
+      if (busy) slotFill.style.background = ctxColor(spct);
       list.appendChild(row);
     }
   }
@@ -373,18 +409,20 @@ const Metrics = (() => {
       drawSpark($("ram-spark"), hist.ram, { max: 100, topPad: bleedTopPad($("ram-card")), grid: true });
     }
 
+    const cpuTotalValue = finite(cpu.total);
     const cpuTotal = $("cpu-total");
-    if (cpuTotal) cpuTotal.textContent = `${(cpu.total ?? 0).toFixed(0)}%`;
-    setUsage(cpuTotal, cpu.total);
-    setBar($("cpu-bar-fill"), cpu.total);
-    const cores = cpu.per_core ? cpu.per_core.length : null;
+    if (cpuTotal) cpuTotal.textContent = cpuTotalValue == null ? "—" : `${cpuTotalValue.toFixed(0)}%`;
+    setUsage(cpuTotal, cpuTotalValue);
+    setBar($("cpu-bar-fill"), cpuTotalValue);
+    const cores = Array.isArray(cpu.per_core) ? cpu.per_core.length : null;
     $("cpu-cores").textContent = cores ? `${cores} cores` : "—";
     const ghzEl = $("cpu-ghz");
     const ghzItem = $("cpu-ghz-item");
-    if (cpu.freq_ghz != null) {
+    const freqGHz = finite(cpu.freq_ghz);
+    if (freqGHz != null && freqGHz > 0) {
       ghzItem.style.display = "";
       ghzItem.classList.remove("muted");
-      ghzEl.textContent = `${cpu.freq_ghz.toFixed(2)} GHz`;
+      ghzEl.textContent = `${freqGHz.toFixed(2)} GHz`;
     } else {
       ghzItem.style.display = "none";
     }
@@ -393,27 +431,32 @@ const Metrics = (() => {
     const sensors = data.cpu_sensors || {};
     const tempItem = $("cpu-temp-item");
     if (tempItem) {
-      if (sensors.temp_c != null) {
+      const tempC = finite(sensors.temp_c);
+      if (tempC != null) {
         tempItem.style.display = "";
-        $("cpu-temp").textContent = `${sensors.temp_c.toFixed(0)} °C`;
+        $("cpu-temp").textContent = `${tempC.toFixed(0)} °C`;
       } else tempItem.style.display = "none";
     }
     const powerItem = $("cpu-power-item");
     if (powerItem) {
-      if (sensors.power_w != null) {
+      const powerW = finite(sensors.power_w);
+      if (powerW != null) {
         powerItem.style.display = "";
-        $("cpu-power").textContent = `${sensors.power_w.toFixed(0)} W`;
+        $("cpu-power").textContent = `${powerW.toFixed(0)} W`;
       } else powerItem.style.display = "none";
     }
 
     const ramValue = $("ram-value");
     const ramDetail = $("ram-detail");
-    if (ramValue) ramValue.textContent = `${(ram.percent ?? 0).toFixed(0)}%`;
-    setUsage(ramValue, ram.percent);
-    setBar($("ram-bar-fill"), ram.percent);
+    const ramPercent = finite(ram.percent);
+    if (ramValue) ramValue.textContent = ramPercent == null ? "—" : `${ramPercent.toFixed(0)}%`;
+    setUsage(ramValue, ramPercent);
+    setBar($("ram-bar-fill"), ramPercent);
     if (ramDetail) {
-      ramDetail.textContent = ram.total_gb ? `${ram.used_gb} / ${ram.total_gb} GB` : "";
-      ramDetail.classList.toggle("muted", !ram.total_gb);
+      const usedGb = finite(ram.used_gb);
+      const totalGb = finite(ram.total_gb);
+      ramDetail.textContent = totalGb ? `${usedGb ?? "—"} / ${totalGb} GB` : "";
+      ramDetail.classList.toggle("muted", !totalGb);
     }
 
     updateGpus(data.gpus || []);
@@ -424,9 +467,11 @@ const Metrics = (() => {
     const stateEl = $("infer-state");
     const draftCell = $("draft-cell");
     if (inf) {
-      promptEl.textContent = inf.prompt_tps == null ? "—" : inf.prompt_tps.toFixed(1);
-      genEl.textContent = inf.gen_tps == null ? "—" : inf.gen_tps.toFixed(1);
-      const slots = inf.slots || [];
+      const promptTps = finite(inf.prompt_tps);
+      const genTps = finite(inf.gen_tps);
+      promptEl.textContent = promptTps == null ? "—" : promptTps.toFixed(1);
+      genEl.textContent = genTps == null ? "—" : genTps.toFixed(1);
+      const slots = Array.isArray(inf.slots) ? inf.slots : [];
       const busy = slots.some((s) => s.busy);
       if (data.preset_slots != null && inf.n_slots && inf.n_slots !== data.preset_slots) {
         // The preset's slot setting is not what the running server has —
@@ -440,8 +485,10 @@ const Metrics = (() => {
       }
       if (inf.last_seq != null && inf.last_seq !== lastSeq) {
         lastSeq = inf.last_seq;
-        if ((inf.draft_proposed || 0) > 0) {
-          const rate = (inf.draft_accepted / inf.draft_proposed) * 100;
+        const proposed = finite(inf.draft_proposed) || 0;
+        const accepted = finite(inf.draft_accepted) || 0;
+        if (proposed > 0) {
+          const rate = Math.min(100, Math.max(0, (accepted / proposed) * 100));
           if (draftCell) {
             draftCell.hidden = false;
             $("draft-rate").textContent = `${rate.toFixed(1)}%`;

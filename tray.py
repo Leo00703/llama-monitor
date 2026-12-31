@@ -325,15 +325,18 @@ def local_host(config: AppConfig) -> str:
 def panel_url(config: AppConfig) -> str:
     # https when TLS is configured: PWA installs need a secure context,
     # and https on localhost / tailscale works without extra setup
-    scheme = "https" if config.panel.tls_cert.strip() else "http"
-    return f"{scheme}://{local_host(config)}:{config.panel.port}"
+    scheme = "https" if config.panel.tls_cert.strip() and config.panel.tls_key.strip() else "http"
+    host = local_host(config)
+    if ":" in host:
+        host = f"[{host.strip('[]')}]"
+    return f"{scheme}://{host}:{config.panel.port}"
 
 
 def _panel_verify(url: str) -> bool:
-    # https is never verified: the cert on a private network is self-signed
-    # or a tailscale cert the host may not trust, and the traffic never
-    # leaves the user's own networks
-    return not url.startswith("https")
+    # Use the default CA verification for HTTPS. There is no self-signed or
+    # pinned-certificate opt-in in PanelSettings; an untrusted certificate
+    # must fail the request instead of silently disabling verification.
+    return True
 
 
 # the tray authenticates with the token from the on-disk config (#92)
@@ -345,13 +348,15 @@ def _panel_headers() -> dict[str, str]:
 
 
 def _panel_get(url: str, path: str, timeout: float):
+    # The top-level helper creates an httpx.Client; keep environment proxies
+    # out of requests carrying the panel token.
     return httpx.get(f"{url}{path}", timeout=timeout, verify=_panel_verify(url),
-                     headers=_panel_headers())
+                     trust_env=False, headers=_panel_headers())
 
 
 def _panel_post(url: str, path: str, timeout: float, **kwargs):
     return httpx.post(f"{url}{path}", timeout=timeout, verify=_panel_verify(url),
-                      headers=_panel_headers(), **kwargs)
+                      trust_env=False, headers=_panel_headers(), **kwargs)
 
 
 def load_mark() -> Image.Image:
@@ -483,15 +488,13 @@ def _drain_ui(icon: pystray.Icon) -> int:
 def start_panel(config: AppConfig) -> tuple[threading.Thread, uvicorn.Server]:
     app = create_app()
     ssl_kwargs = {}
+    if bool(config.panel.tls_cert.strip()) != bool(config.panel.tls_key.strip()):
+        raise ValueError("panel TLS certificate and key must be configured together")
     if config.panel.tls_cert.strip():
-        if not config.panel.tls_key.strip():
-            log.warning("panel.tls_cert set but panel.tls_key is empty — "
-                        "starting without TLS")
-        else:
-            ssl_kwargs = {
-                "ssl_certfile": config.panel.tls_cert,
-                "ssl_keyfile": config.panel.tls_key,
-            }
+        ssl_kwargs = {
+            "ssl_certfile": config.panel.tls_cert,
+            "ssl_keyfile": config.panel.tls_key,
+        }
     cfg = uvicorn.Config(
         app,
         host=config.panel.host or "127.0.0.1",
@@ -875,10 +878,12 @@ def _restart_app(deferred: bool = False) -> None:
     just shut down. In both cases the llama-server child is left running
     (set_linger_server): the relaunched panel adopts it as an external
     server, so an in-flight inference survives the update and this process
-    exits without the stop-timeout waits.
+    exits without the stop-timeout waits. Deferred updates have already
+    spawned their bootstrap helper; direct updates enable linger only after
+    the relaunch spawn succeeds.
     """
-    set_linger_server()
     if deferred:
+        set_linger_server()
         log.info("update: deferred bootstrap relaunch — exiting without spawning")
         _stop.set()
         if _icon is not None:
@@ -901,6 +906,9 @@ def _restart_app(deferred: bool = False) -> None:
     except Exception:
         log.exception("update: failed to spawn the relaunch process — staying up")
         return
+    # Do not linger when the relaunch could not be spawned: this process stays
+    # up and must retain normal server shutdown behavior.
+    set_linger_server()
     _stop.set()
     if _icon is not None:
         _icon.stop()

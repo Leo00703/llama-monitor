@@ -29,6 +29,7 @@ BOOTSTRAP_WAIT_SECONDS = 90  # max wait for the old process to exit (helper)
 
 _lock = threading.Lock()      # guards _cache only — never held across git
 _exec_lock = threading.Lock()  # one check (git fetch) at a time (#105)
+_apply_lock = threading.Lock()  # serializes apply and result consumption
 _cache: dict[str, Any] = {"ts": 0.0, "data": None}
 
 
@@ -61,6 +62,21 @@ def _git(root: Path, *args: str, timeout: float = 60.0,
         return proc.returncode, out, proc.stderr.strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 128, "", f"git {args[0] if args else ''} failed: {exc}"
+
+
+class _GitQueryError(RuntimeError):
+    """A required Git query failed; continuing could discard local work."""
+
+
+def _git_required(root: Path, *args: str, timeout: float = 60.0,
+                  raw: bool = False) -> str:
+    """Run a Git query that must succeed before an update can proceed."""
+    rc, out, err = _git(root, *args, timeout=timeout, raw=raw)
+    if rc != 0:
+        command = args[0] if args else ""
+        detail = err or out.strip() or "unknown error"
+        raise _GitQueryError(f"git {command} failed: {detail}")
+    return out
 
 
 def _is_worktree(root: Optional[Path]) -> bool:
@@ -100,9 +116,11 @@ def _read_buildinfo() -> Optional[dict[str, Any]]:
     return {"sha": sha[:9], "date": str(data.get("date") or ""), "source": "build"}
 
 
-def current_version() -> dict[str, Any]:
+def current_version(_required: bool = False) -> dict[str, Any]:
     """Version of the RUNNING app: the frozen exe reports the commit it was
-    built from; a dev checkout reports its live git HEAD."""
+    built from; a dev checkout reports its live git HEAD. Update checks use
+    ``_required`` to reject failed Git queries instead of using the fallback.
+    """
     if _frozen():
         info = _read_buildinfo()
         if info:
@@ -110,6 +128,12 @@ def current_version() -> dict[str, Any]:
     root = repo_root()
     if _is_worktree(root):
         assert root is not None
+        if _required:
+            sha = _git_required(root, "rev-parse", "--short=9", "HEAD")
+            if not sha:
+                raise _GitQueryError("git rev-parse returned an empty HEAD ref")
+            date = _git_required(root, "log", "-1", "--format=%cI", "HEAD")
+            return {"sha": sha, "date": date or "", "source": "git"}
         rc, sha, _ = _git(root, "rev-parse", "--short=9", "HEAD")
         if rc == 0 and sha:
             rc, date, _ = _git(root, "log", "-1", "--format=%cI", "HEAD")
@@ -124,7 +148,7 @@ def _check_now() -> dict[str, Any]:
         "git": True,
         "repo": False,
         "origin": "",
-        "current": current_version(),
+        "current": current_version(_required=True),
         "latest": None,
         "behind": 0,
         "ahead": 0,
@@ -134,42 +158,49 @@ def _check_now() -> dict[str, Any]:
         "checked_at": time.time(),
     }
     if root is None or not root.exists():
+        out["ok"] = False
         out["error"] = f"no repo found at {root}"
         return out
     if not _is_worktree(root):
+        out["ok"] = False
         out["error"] = f"not a git checkout: {root}"
         return out
     out["repo"] = True
     rc, origin, _ = _git(root, "config", "--get", "remote.origin.url")
     out["origin"] = origin if rc == 0 else ""
     if not out["origin"]:
+        out["ok"] = False
         out["error"] = "no origin remote configured"
         return out
     rc, _, err = _git(root, "fetch", "origin", "--quiet", "--prune", timeout=FETCH_TIMEOUT)
     if rc != 0:
+        out["ok"] = False
         out["error"] = f"git fetch failed: {err or 'network error?'}"
         return out
     ref = _remote_ref(root)
     if ref is None:
+        out["ok"] = False
         out["error"] = "could not determine the remote default branch"
         return out
-    rc, latest_sha, _ = _git(root, "rev-parse", "--short=9", ref)
-    if rc != 0:
-        out["error"] = f"fetch produced no {ref} ref"
-        return out
-    rc, latest_date, _ = _git(root, "log", "-1", "--format=%cI", ref)
+    latest_sha = _git_required(root, "rev-parse", "--short=9", ref)
+    if not latest_sha:
+        raise _GitQueryError(f"git rev-parse returned an empty {ref} ref")
+    latest_date = _git_required(root, "log", "-1", "--format=%cI", ref)
     out["latest"] = {"sha": latest_sha, "date": latest_date or ""}
-    rc, behind, _ = _git(root, "rev-list", "--count", f"HEAD..{ref}")
-    out["behind"] = int(behind) if rc == 0 and behind.isdigit() else 0
-    rc, ahead, _ = _git(root, "rev-list", "--count", f"{ref}..HEAD")
-    out["ahead"] = int(ahead) if rc == 0 and ahead.isdigit() else 0
+    behind = _git_required(root, "rev-list", "--count", f"HEAD..{ref}")
+    if not behind.isdigit():
+        raise _GitQueryError(f"git rev-list returned an invalid behind count: {behind!r}")
+    out["behind"] = int(behind)
+    ahead = _git_required(root, "rev-list", "--count", f"{ref}..HEAD")
+    if not ahead.isdigit():
+        raise _GitQueryError(f"git rev-list returned an invalid ahead count: {ahead!r}")
+    out["ahead"] = int(ahead)
     if out["behind"] > 0:
-        rc, log_out, _ = _git(root, "log", "--format=%h%x1f%s", f"HEAD..{ref}")
-        if rc == 0:
-            for line in log_out.splitlines()[:MAX_COMMITS]:
-                sha, _, subject = line.partition("\x1f")
-                if sha:
-                    out["commits"].append({"sha": sha, "subject": subject})
+        log_out = _git_required(root, "log", "--format=%h%x1f%s", f"HEAD..{ref}")
+        for line in log_out.splitlines()[:MAX_COMMITS]:
+            sha, _, subject = line.partition("\x1f")
+            if sha:
+                out["commits"].append({"sha": sha, "subject": subject})
     dirty_lines = _dirty_lines(root)
     out["dirty"] = bool(dirty_lines)
     out["dirty_paths"] = dirty_lines[:8]
@@ -187,10 +218,8 @@ def _dirty_lines(root: Path) -> list[str]:
     is "XY path" terminated by NUL, and rename/copy entries carry the
     source path in one extra NUL field. raw=True keeps the first entry's
     leading worktree-status space from being .strip()'d off the stdout."""
-    rc, out, _ = _git(root, "status", "--porcelain", "-z",
-                      "--untracked-files=no", raw=True)
-    if rc != 0:
-        return []
+    out = _git_required(root, "status", "--porcelain", "-z",
+                        "--untracked-files=no", raw=True)
     paths: list[str] = []
     fields = out.split("\0")
     skip_next = False
@@ -374,13 +403,20 @@ def _write_bootstrap_ps1(
         "'pending' | Set-Content -LiteralPath $result -Encoding utf8\r\n"
         "if ($killedNote) { $killedNote | Out-File -LiteralPath $result -Append -Encoding utf8 }\r\n"
         "$gitOut = & git -C $repo merge --ff-only $ref 2>&1\r\n"
+        "$mergeExit = $LASTEXITCODE\r\n"
         "$gitOut | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "if ($LASTEXITCODE -ne 0) {\r\n"
+        "if ($mergeExit -ne 0) {\r\n"
         "  'RESULT:fail' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
         "} else {\r\n"
         "  $sha = & git -C $repo rev-parse --short HEAD 2>$null\r\n"
-        "  'RESULT:ok' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
-        "  \"SHA:$sha\" | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "  $shaExit = $LASTEXITCODE\r\n"
+        "  if ($shaExit -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) {\r\n"
+        "    'RESULT:fail' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "    'error: could not verify the updated revision; inspect git status manually' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "  } else {\r\n"
+        "    'RESULT:ok' | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "    \"SHA:$sha\" | Out-File -LiteralPath $result -Append -Encoding utf8\r\n"
+        "  }\r\n"
         "}\r\n"
         "# The old app's env carries PyInstaller onefile role vars (_PYI_*);\r\n"
         "# PyInstaller >= 6.22 would treat the relaunched exe as a spoofed\r\n"
@@ -428,6 +464,12 @@ def _start_deferred(
 
 
 def consume_update_result() -> Optional[dict[str, Any]]:
+    """Consume a deferred result without racing an apply operation."""
+    with _apply_lock:
+        return _consume_update_result()
+
+
+def _consume_update_result() -> Optional[dict[str, Any]]:
     """One-shot outcome of a deferred bootstrap update, if pending.
 
     The helper writes ``<data-dir>/update-result.txt`` (``pending``, the git
@@ -481,11 +523,20 @@ def consume_update_result() -> Optional[dict[str, Any]]:
 def apply_update() -> dict[str, Any]:
     """Fast-forward pull of the remote default branch.
 
-    Refuses a dirty tree or local divergence — the update never rewrites or
-    discards local work. Frozen on Windows the merge is deferred to the
-    bootstrap helper (the running exe is locked by Windows until this
-    process exits; the helper merges and relaunches the app).
+    Refuses a dirty tree or local divergence. Automatic hard reset is never
+    attempted; a dirty frozen-Windows checkout requires manual recovery.
+    Frozen on Windows the merge is deferred to the bootstrap helper (the
+    running exe is locked by Windows until this process exits; the helper
+    merges and relaunches the app).
     """
+    with _apply_lock:
+        try:
+            return _apply_update()
+        except _GitQueryError as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+def _apply_update() -> dict[str, Any]:
     root = repo_root()
     if not _is_worktree(root):
         return {"ok": False, "error": "app is not running from a git checkout"}
@@ -503,20 +554,16 @@ def apply_update() -> dict[str, Any]:
                                           "commit or revert them first: "
                                           + ", ".join(dirty[:5])
                                           + "  (git status shows the details)"}
-        # Frozen deployment checkouts are never edited by hand, so a dirty
-        # tree is a leftover from an interrupted update (the merge died
-        # mid-checkout, e.g. the exe was still locked by the onefile parent
-        # and the frontend files had already been written). Restore the tree
-        # to HEAD and let the ff merge below re-apply the changes cleanly.
-        rc, out, err = _git(root, "reset", "--hard", "HEAD")
-        if rc != 0:
-            return {"ok": False, "error": "the repo has local changes and the "
-                                          "automatic recovery failed: "
-                                          + (err or out or "git reset --hard HEAD")}
-        log.warning("update: discarded leftover local change(s) before the "
-                    "update: %s", ", ".join(dirty[:10]))
-    rc, ahead, _ = _git(root, "rev-list", "--count", f"{ref}..HEAD")
-    if rc == 0 and ahead.isdigit() and int(ahead) > 0:
+        return {"ok": False, "error": "the repo has local changes; automatic "
+                                      "recovery is disabled. Inspect `git status`, "
+                                      "commit or revert local changes, and manually "
+                                      "recover any interrupted update before retrying: "
+                                      + ", ".join(dirty[:5])
+                                      + "  (git status shows the details)"}
+    ahead = _git_required(root, "rev-list", "--count", f"{ref}..HEAD")
+    if not ahead.isdigit():
+        raise _GitQueryError(f"git rev-list returned an invalid ahead count: {ahead!r}")
+    if int(ahead) > 0:
         return {"ok": False, "error": "local commits are ahead of the remote — push them first"}
     # Frozen on Windows: the running exe is locked by Windows, so the merge
     # must run in the bootstrap helper AFTER this process exits (it

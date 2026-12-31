@@ -32,18 +32,21 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Optional
 
 import httpx
@@ -556,13 +559,8 @@ async def find_asset(client: httpx.AsyncClient, tag: str, variant: str) -> Optio
     plat, arch = local_platform(), local_arch()
     for a in assets:
         p = parse_build_asset(a.get("name") or "")
-        if p and p["platform"] == plat and p["arch"] == arch and p["variant"] == variant:
-            return a
-    # safety net for a name shape the parser did not anticipate
-    prefix = f"llama-{tag}-bin-{variant}"
-    for a in assets:
-        n = a.get("name") or ""
-        if n.startswith(prefix) and (n.endswith(".zip") or n.endswith(".tar.gz")):
+        if (p and p["tag"] == tag and p["platform"] == plat
+                and p["arch"] == arch and p["variant"] == variant):
             return a
     return None
 
@@ -608,10 +606,131 @@ async def find_companion_asset(
 
 ProgressCb = Callable[[int, int], None]
 
+_DOWNLOAD_CHUNK_SIZE = 256 * 1024
+_DOWNLOAD_MAX_BYTES = 4 * 1024**3
+_DOWNLOAD_TOTAL_TIMEOUT = 600.0
+
+
+def _absolute_destination(path: Path) -> Path:
+    raw = Path(os.fspath(path))
+    if not raw.is_absolute():
+        if PureWindowsPath(raw).drive:
+            raise UpdateError("refusing a drive-relative destination path")
+        raw = Path.cwd() / raw
+    return raw
+
+
+def _is_link_or_reparse(st) -> bool:
+    return stat.S_ISLNK(st.st_mode) or (
+        os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & 0x400))
+
+
+def _verify_directory(path: Path, create: bool = False) -> Optional[Path]:
+    """Return an absolute directory path without following any symlink."""
+    raw = _absolute_destination(path)
+
+    def checked(current: Path):
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise UpdateError("destination path is unavailable") from exc
+        if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            raise UpdateError("refusing a symlinked or non-directory destination ancestor")
+        return st
+
+    # Inspect the unnormalized path first: a symlink followed by `..` must
+    # still be rejected even though normalization would hide that component.
+    current = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        if part == ".":
+            continue
+        current = current / part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise UpdateError("destination path is unavailable") from exc
+        if _is_link_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            raise UpdateError("refusing a symlinked or non-directory destination ancestor")
+    raw = Path(os.path.normpath(os.fspath(raw)))
+
+    current = Path(raw.anchor)
+    st = checked(current)
+    if st is None:
+        if not create:
+            return None
+        current.mkdir(parents=True, exist_ok=True)
+        st = checked(current)
+        if st is None:
+            raise UpdateError("could not create destination directory")
+    for part in raw.parts[1:]:
+        if part == ".":
+            continue
+        current = current / part
+        st = checked(current)
+        if st is None:
+            if not create:
+                return None
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            st = checked(current)
+            if st is None:
+                raise UpdateError("could not create destination directory")
+    return current
+
+
+def _require_directory(path: Path, *, create: bool = False) -> Path:
+    verified = _verify_directory(path, create=create)
+    if verified is None:
+        raise UpdateError("destination directory is unavailable")
+    return verified
+
+
+def _check_download_entry(path: Path) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise UpdateError("download destination is unavailable") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise UpdateError("refusing a symlinked or non-regular download destination")
+
+
+def _open_part(path: Path):
+    # Unlink first so a stale hard link cannot be truncated through another name.
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _download_paths(dest: Path) -> tuple[Path, Path]:
+    absolute = _absolute_destination(dest)
+    parent = _require_directory(absolute.parent, create=True)
+    absolute = parent / absolute.name
+    tmp = parent / (absolute.name + ".part")
+    _check_download_entry(absolute)
+    _check_download_entry(tmp)
+    return absolute, tmp
+
 
 async def download_file(asset: dict, dest: Path,
                         progress: Optional[ProgressCb] = None,
-                        expected_sha256: str = "") -> str:
+                        expected_sha256: str = "",
+                        max_bytes: Optional[int] = None,
+                        timeout: Optional[float] = None) -> str:
     """Stream a release asset to dest; returns its sha256 hex.
 
     Atomic replace; .part removed on failure. (#96) The digest is computed
@@ -620,14 +739,43 @@ async def download_file(asset: dict, dest: Path,
     asset (the release API's `digest` field, "sha256:<hex>" — present on
     llama.cpp assets, verified against b12418; skipped when a release
     carries none); and — when the caller passes it — the user-configured
-    `expected_sha256` pin. The API digest arrives over a different host and
-    request than the archive bytes (api.github.com vs the release CDN), so
-    it catches a corrupted or substituted download with no setup; the pin
-    additionally survives a re-uploaded asset."""
-    tmp = dest.parent / (dest.name + ".part")
-    digest = hashlib.sha256()
+    `expected_sha256` pin. `max_bytes` optionally lowers the byte ceiling;
+    `timeout` is a total deadline rather than a per-socket-operation timeout.
+    The API digest arrives over a different host and request than the archive
+    bytes (api.github.com vs the release CDN), so it catches a corrupted or
+    substituted download with no setup; the pin additionally survives a
+    re-uploaded asset."""
+    dest, tmp = _download_paths(dest)
+    declared_value = asset.get("size")
+    declared_known = declared_value is not None
+    declared = 0 if declared_value is None else declared_value
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+        raise UpdateError("invalid declared download size")
+    configured = max_bytes
+    if configured is None:
+        configured = asset.get("max_bytes", asset.get("max_download_bytes"))
+    if configured is not None and (
+            isinstance(configured, bool) or not isinstance(configured, int)
+            or configured <= 0):
+        raise UpdateError("invalid download byte limit")
+    cap = min(declared if declared_known else _DOWNLOAD_MAX_BYTES,
+              _DOWNLOAD_MAX_BYTES)
+    if configured is not None:
+        cap = min(cap, configured)
+    deadline = _DOWNLOAD_TOTAL_TIMEOUT if timeout is None else timeout
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        raise UpdateError("invalid download total deadline")
     try:
-        total = asset.get("size") or 0
+        deadline = float(deadline)
+    except (OverflowError, ValueError):
+        raise UpdateError("invalid download total deadline") from None
+    if not math.isfinite(deadline) or deadline <= 0:
+        raise UpdateError("invalid download total deadline")
+    name = asset.get("name") or dest.name
+    digest = hashlib.sha256()
+
+    async def _run() -> str:
+        total = declared
         done = 0
         last_tick = 0.0
         async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=20),
@@ -635,19 +783,33 @@ async def download_file(asset: dict, dest: Path,
             async with client.stream("GET", asset["browser_download_url"]) as resp:
                 if resp.status_code != 200:
                     raise UpdateError(f"download failed (HTTP {resp.status_code})")
-                with open(tmp, "wb") as f:
-                    async for chunk in resp.aiter_bytes(256 * 1024):
+                headers = getattr(resp, "headers", None) or {}
+                length = headers.get("Content-Length", headers.get("content-length"))
+                if length:
+                    try:
+                        length_value = int(length)
+                    except ValueError:
+                        pass
+                    else:
+                        if length_value > cap:
+                            raise UpdateError(
+                                f"{name}: download exceeds {cap} byte limit")
+                with _open_part(tmp) as f:
+                    async for chunk in resp.aiter_bytes(_DOWNLOAD_CHUNK_SIZE):
+                        next_done = done + len(chunk)
+                        if next_done > cap:
+                            raise UpdateError(
+                                f"{name}: download exceeds {cap} byte limit")
                         f.write(chunk)
                         digest.update(chunk)
-                        done += len(chunk)
+                        done = next_done
                         now = time.time()
                         if progress and now - last_tick > 0.3:
                             last_tick = now
                             progress(done, total)
                 if progress:  # fast (local) downloads may never hit the tick
                     progress(done, total)
-        name = asset.get("name") or dest.name
-        if total and done != total:
+        if declared_known and done != total:
             raise UpdateError(
                 f"{name}: download size mismatch — got {done} bytes, "
                 f"the asset declares {total}")
@@ -664,39 +826,313 @@ async def download_file(asset: dict, dest: Path,
                 f"{name}: sha256 mismatch — downloaded {sha}, expected "
                 f"{expected} (llama_backend.expected_sha256); refusing to "
                 "install an archive that does not match the pinned digest")
+        _require_directory(dest.parent)
+        _check_download_entry(dest)
+        _check_download_entry(tmp)
         tmp.replace(dest)
         return sha
-    except BaseException:
-        # never leave stale partials — retries used to re-download over them
-        # and they accumulated as multi-GB orphans (#72)
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=deadline)
+    except BaseException as exc:
+        # Never leave stale partials, including after timeout/cancellation.
         with contextlib.suppress(OSError):
             tmp.unlink()
+        if isinstance(exc, asyncio.TimeoutError):
+            raise UpdateError(
+                f"{name}: download exceeded {deadline:g}s total deadline") from exc
         raise
 
 
+# Shared archive limits; CUDA companions need headroom over their compressed size.
+_TAR_MAX_MEMBERS = 10_000
+_TAR_MAX_EXTRACTED_BYTES = 4 * 1024**3
+
+
+def _archive_path(name: str, *, link: bool = False) -> PureWindowsPath:
+    label = "link target" if link else "member path"
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise UpdateError(f"unsafe archive {label} {name!r}: empty or invalid path")
+    # Tar and ZIP both need POSIX and Windows path forms checked on every host.
+    path = PureWindowsPath(name)
+    if name.startswith(("/", "\\")) or path.drive or path.root:
+        raise UpdateError(f"unsafe archive {label} {name!r}: absolute path")
+    if ".." in path.parts or any(PureWindowsPath(part).drive for part in path.parts):
+        raise UpdateError(
+            f"unsafe archive {label} {name!r}: parent traversal or drive-qualified path")
+    return path
+
+
+def _is_within(root: Path, target: Path) -> bool:
+    root_s = os.path.normcase(os.path.realpath(root))
+    target_s = os.path.normcase(os.path.realpath(target))
+    try:
+        return os.path.commonpath((root_s, target_s)) == root_s
+    except ValueError:
+        return False
+
+
+def _fresh_destination(dest: Path) -> tuple[Path, Path]:
+    verified = _require_directory(dest, create=True)
+    if verified == verified.parent:
+        raise UpdateError("refusing a filesystem root as extraction destination")
+    _require_directory(verified)
+    staging = Path(tempfile.mkdtemp(
+        prefix=".llama-monitor-extract-", dir=str(verified)))
+    try:
+        _require_directory(staging)
+    except BaseException:
+        _cleanup_staging(staging)
+        raise
+    return verified, staging
+
+
+def _cleanup_staging(staging: Path) -> None:
+    with contextlib.suppress(OSError):
+        shutil.rmtree(staging)
+
+
+def _verify_extracted_tree(root: Path) -> None:
+    """Check the fresh tree without following links and bound its real size."""
+    total_size = 0
+    inodes: set[tuple[int, int]] = set()
+
+    def visit(directory: Path) -> None:
+        nonlocal total_size
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                st = entry.stat(follow_symlinks=False)
+                if _is_link_or_reparse(st):
+                    if not stat.S_ISLNK(st.st_mode):
+                        raise UpdateError("extracted reparse point is not supported")
+                    target = Path(os.path.join(
+                        os.fspath(path.parent), os.readlink(path)))
+                    if not _is_within(root, target):
+                        raise UpdateError("extracted symlink escapes destination")
+                    continue
+                if not _is_within(root, path):
+                    raise UpdateError("extracted member escapes destination")
+                if stat.S_ISDIR(st.st_mode):
+                    visit(path)
+                elif stat.S_ISREG(st.st_mode):
+                    key = (st.st_dev, st.st_ino)
+                    if key not in inodes:
+                        inodes.add(key)
+                        total_size += st.st_size
+                        if total_size > _TAR_MAX_EXTRACTED_BYTES:
+                            raise UpdateError(
+                                f"archive exceeds {_TAR_MAX_EXTRACTED_BYTES} bytes of extracted data")
+                else:
+                    raise UpdateError("unsupported extracted file type")
+
+    visit(root)
+
+
+def _merge_entry(src: Path, dst: Path, *, apply: bool = True) -> None:
+    src_st = src.lstat()
+    _require_directory(dst.parent)
+    try:
+        dst_st = dst.lstat()
+    except FileNotFoundError:
+        dst_st = None
+    if stat.S_ISDIR(src_st.st_mode):
+        if dst_st is None:
+            if apply:
+                os.replace(src, dst)
+            return
+        if _is_link_or_reparse(dst_st) or not stat.S_ISDIR(dst_st.st_mode):
+            raise UpdateError("refusing to merge over a non-directory destination")
+        _require_directory(dst)
+        with os.scandir(src) as entries:
+            children = [Path(entry.path) for entry in entries]
+        for child in children:
+            _merge_entry(child, dst / child.name, apply=apply)
+        if apply:
+            src.rmdir()
+        return
+    if dst_st is not None and stat.S_ISDIR(dst_st.st_mode):
+        raise UpdateError("refusing to replace a destination directory with a file")
+    # os.replace replaces a final symlink itself; it never follows that link.
+    if apply:
+        os.replace(src, dst)
+
+
+def _merge_staging(staging: Path, dest: Path) -> None:
+    _require_directory(dest)
+    with os.scandir(staging) as entries:
+        sources = [Path(entry.path) for entry in entries]
+    for src in sources:
+        if src.parent == staging and src.name == staging.name:
+            raise UpdateError("archive collides with the extraction staging directory")
+        _merge_entry(src, dest / src.name, apply=False)
+    for src in sources:
+        _merge_entry(src, dest / src.name)
+    staging.rmdir()
+
+
+def _tar_path(name: str, member: tarfile.TarInfo, *, link: bool = False) -> PureWindowsPath:
+    # Kept as a small compatibility wrapper for the earlier tar-only helper.
+    return _archive_path(name, link=link)
+
+
+def _validate_tar_member(member: tarfile.TarInfo, dest: Path) -> None:
+    path = _tar_path(member.name, member)
+    if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+        raise UpdateError(f"unsafe tar member {member.name!r}: unsupported file type")
+    if not path.parts and not member.isdir():
+        raise UpdateError(f"unsafe tar member {member.name!r}: invalid path")
+    if member.issym() or member.islnk():
+        target = _tar_path(member.linkname, member, link=True)
+        if not target.parts:
+            raise UpdateError(f"unsafe tar link target {member.linkname!r}: invalid path")
+    # Validate with the standard filter before writing anything as well as
+    # during extraction, so its destination/link checks run up front.
+    try:
+        tarfile.data_filter(member, str(dest))
+    except (tarfile.TarError, OSError, ValueError) as exc:
+        raise UpdateError(f"unsafe tar member {member.name!r}: {exc}") from exc
+
+
+def _tar_members(t: tarfile.TarFile, dest: Path) -> list[tarfile.TarInfo]:
+    members: list[tarfile.TarInfo] = []
+    total_size = 0
+    for member in t:
+        if len(members) >= _TAR_MAX_MEMBERS:
+            raise UpdateError(f"tar archive has more than {_TAR_MAX_MEMBERS} members")
+        _validate_tar_member(member, dest)
+        if not isinstance(member.size, int) or member.size < 0:
+            raise UpdateError(f"unsafe tar member {member.name!r}: invalid size")
+        # Declared sizes also bound sparse files before they are written.
+        total_size += member.size
+        if total_size > _TAR_MAX_EXTRACTED_BYTES:
+            raise UpdateError(
+                f"tar archive exceeds {_TAR_MAX_EXTRACTED_BYTES} bytes of extracted data")
+        members.append(member)
+    return members
+
+
+def _zip_kind(info: zipfile.ZipInfo) -> str:
+    mode = (info.external_attr >> 16) & 0xFFFF
+    file_type = stat.S_IFMT(mode)
+    if info.is_dir():
+        if file_type not in (0, stat.S_IFDIR, stat.S_IFREG):
+            raise UpdateError(f"unsafe ZIP member {info.filename!r}: invalid directory type")
+        return "dir"
+    # A zero type is normal for DOS-created ZIPs; any explicit non-regular
+    # type (especially symlinks, devices, and FIFOs) is rejected.
+    if file_type not in (0, stat.S_IFREG):
+        raise UpdateError(f"unsafe ZIP member {info.filename!r}: unsupported file type")
+    return "file"
+
+
+def _zip_members(z: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    infos = z.infolist()
+    if len(infos) > _TAR_MAX_MEMBERS:
+        raise UpdateError(f"ZIP archive has more than {_TAR_MAX_MEMBERS} members")
+    total_size = 0
+    seen: dict[str, str] = {}
+    for info in infos:
+        path = _archive_path(info.filename)
+        kind = _zip_kind(info)
+        if not path.parts and kind != "dir":
+            raise UpdateError(f"unsafe ZIP member {info.filename!r}: invalid path")
+        size = info.file_size
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise UpdateError(f"unsafe ZIP member {info.filename!r}: invalid size")
+        total_size += size
+        if total_size > _TAR_MAX_EXTRACTED_BYTES:
+            raise UpdateError(
+                f"ZIP archive exceeds {_TAR_MAX_EXTRACTED_BYTES} bytes of extracted data")
+        key = os.path.normcase("/".join(path.parts)) if path.parts else "."
+        previous = seen.get(key)
+        if previous is not None and (previous == "file" or kind == "file"):
+            raise UpdateError(f"duplicate or conflicting ZIP member {info.filename!r}")
+        seen[key] = kind
+    return infos
+
+
+def _zip_target(root: Path, info: zipfile.ZipInfo) -> tuple[Path, str]:
+    path = _archive_path(info.filename)
+    kind = _zip_kind(info)
+    if not path.parts:
+        if kind != "dir":
+            raise UpdateError(f"unsafe ZIP member {info.filename!r}: invalid path")
+        return root, kind
+    target = root.joinpath(*path.parts)
+    if not _is_within(root, target):
+        raise UpdateError(f"unsafe ZIP member {info.filename!r}: escapes destination")
+    return target, kind
+
+
+def _extract_zip(z: zipfile.ZipFile, infos: list[zipfile.ZipInfo],
+                 staging: Path) -> None:
+    total_size = 0
+    for info in infos:
+        target, kind = _zip_target(staging, info)
+        if kind == "dir":
+            _require_directory(target, create=True)
+            continue
+        _require_directory(target.parent, create=True)
+        written = 0
+        with z.open(info, "r") as source:
+            with open(target, "xb") as out:
+                while True:
+                    chunk = source.read(_DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    if written + len(chunk) > info.file_size:
+                        raise UpdateError(
+                            f"ZIP member {info.filename!r} exceeds its declared size")
+                    if total_size + len(chunk) > _TAR_MAX_EXTRACTED_BYTES:
+                        raise UpdateError("ZIP archive exceeds the extracted-size limit")
+                    out.write(chunk)
+                    written += len(chunk)
+                    total_size += len(chunk)
+        if written != info.file_size:
+            raise UpdateError(f"ZIP member {info.filename!r} has a size mismatch")
+
+
 def extract_archive(archive: Path, dest: Path) -> None:
-    dest.mkdir(parents=True, exist_ok=True)
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(dest)
-    elif archive.name.endswith(".tar.gz"):
-        with tarfile.open(archive, "r:gz") as t:
-            # capability, not version: patched 3.10/3.11 backport the filter
-            # and would otherwise silently extract unfiltered (#97)
-            if hasattr(tarfile, "data_filter"):
-                t.extractall(dest, filter="data")
-            else:
-                t.extractall(dest)
-    else:
+    is_zip = archive.suffix == ".zip"
+    is_tar = archive.name.endswith(".tar.gz")
+    if not is_zip and not is_tar:
         raise UpdateError(f"unsupported archive: {archive.name}")
+    if is_tar and (not hasattr(tarfile, "data_filter")
+                   or not callable(tarfile.data_filter)):
+        # Capability, not version: patched 3.10/3.11 backports the filter.
+        # Never fall back to an unfiltered extractall when it is unavailable.
+        raise UpdateError("refusing tar extraction: tarfile.data_filter is unavailable")
+    verified, staging = _fresh_destination(dest)
+    try:
+        if is_zip:
+            with zipfile.ZipFile(archive) as z:
+                infos = _zip_members(z)
+                _extract_zip(z, infos, staging)
+        else:
+            with tarfile.open(archive, "r:gz") as t:
+                members = _tar_members(t, staging)
+                t.extractall(staging, members=members, filter="data")
+        _verify_extracted_tree(staging)
+        _merge_staging(staging, verified)
+    except (zipfile.BadZipFile, tarfile.TarError, RuntimeError) as exc:
+        raise UpdateError(f"could not safely extract archive: {exc}") from exc
+    finally:
+        _cleanup_staging(staging)
     if os.name != "nt":
-        # Release archives are not guaranteed to keep the executable bit
-        # (zip extraction and tar's `data` filter both can drop it) — a
-        # panel-installed macOS/Linux build without +x fails with EACCES.
-        exe = dest / server_exe_name()
-        if exe.is_file():
+        # Release archives are not guaranteed to keep the executable bit.
+        _require_directory(verified)
+        exe = verified / server_exe_name()
+        try:
+            st = exe.lstat()
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISREG(st.st_mode):
             with contextlib.suppress(OSError):
-                os.chmod(exe, 0o755)
+                if os.chmod in os.supports_follow_symlinks:
+                    os.chmod(exe, 0o755, follow_symlinks=False)
+                else:
+                    os.chmod(exe, 0o755)
 
 
 async def verify_build(build_dir: Path, expected_tag: str) -> dict[str, Any]:

@@ -6,27 +6,35 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Default least-privilege (#96): only the job that commits the refreshed
-# exe back to main gets contents: write (job level, see build-exe).
+# Default least-privilege (#96, #225): build/test jobs stay read-only. Only
+# publish-exe gets contents: write, and only for a main-branch push.
 permissions:
   contents: read
+
+# Do not let an older push build publish its exe after a newer push for this
+# ref. PR and manual runs use unique groups so they cannot cancel a push build.
+concurrency:
+  group: build-exe-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build-exe:
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      skip: ${{ steps.skip.outputs.skip }}
     env:
       # Python 3.14 on Windows needs this for case-insensitive imports
       # (the PyInstaller package dir has mixed case). Harmless otherwise.
       PYTHONCASEOK: "1"
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
-      # The refresh step below commits the built exe back to main, which
+      # The publish job below commits the built exe back to main, which
       # triggers this workflow again. Detect that self-trigger by the bot's
       # own last commit (message + author) and skip the whole build, which
       # terminates the loop after one extra run. Anything the user pushes
@@ -100,8 +108,37 @@ jobs:
         if: steps.skip.outputs.skip != 'true'
         run: .\dist\llama-monitor.exe --smoke
 
+      - name: Upload artifact
+        if: steps.skip.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llama-monitor
+          path: dist/llama-monitor.exe
+
+  publish-exe:
+    # Only a main-branch push can publish. PR and manual builds never run
+    # this write-capable job.
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs['build-exe'].outputs.skip != 'true'
+    needs: build-exe
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Download built exe
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: llama-monitor
+          path: dist
+
       - name: Commit refreshed exe to the repo root (so `git pull` ships it)
-        if: steps.skip.outputs.skip != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
@@ -140,13 +177,6 @@ jobs:
             echo "::error::could not publish the refreshed exe after 5 attempts — main unchanged"
             exit 1
           fi
-
-      - name: Upload artifact
-        if: steps.skip.outputs.skip != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: llama-monitor
-          path: dist/llama-monitor.exe
 
   build-mac-app:
     # macOS menu bar app (#203): runs build_mac_app.sh verbatim (the

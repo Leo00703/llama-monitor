@@ -65,7 +65,7 @@ const Models = {
     // last and re-render the stale tree — only the newest request may apply
     const my = ++this._reqSeq;
     try {
-      const data = await API.get("/api/models", 60000);
+      const data = API.expectObject(await API.get("/api/models", 60000));
       if (my !== this._reqSeq) return; // a newer refresh won the race
       this.models = data.models || [];
       this.root = data.root || "";

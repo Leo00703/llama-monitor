@@ -83,7 +83,20 @@ function request(path, init = {}, timeout = API_TIMEOUT, retried = false) {
     .finally(() => clearTimeout(t));
 }
 
+function expectObject(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("panel returned an invalid JSON object");
+  }
+  if (data.ok === false) {
+    const err = new Error(data.error || "panel request failed");
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
 const API = {
+  expectObject,
   get: (path, timeout) => request(path, { headers: { Accept: "application/json" } }, timeout),
 
   post(path, body, timeout) {
@@ -112,28 +125,29 @@ const API = {
   async download(path, timeout = API_TIMEOUT) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeout);
-    let res;
     try {
-      res = await fetch(path, { headers: authHeaders({ Accept: "*/*" }), signal: ctrl.signal });
+      const res = await fetch(path, { headers: authHeaders({ Accept: "*/*" }), signal: ctrl.signal });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) { /* non-JSON */ }
+        throw new Error(msg);
+      }
+      // Keep the abort signal alive through body consumption: headers can
+      // arrive while a slow CSV or error body is still streaming.
+      const blob = await res.blob();
+      const cd = res.headers.get("Content-Disposition") || "";
+      const m = /filename="?([^";]+)"?/i.exec(cd);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = m ? m[1] : "download";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     } finally {
       clearTimeout(t);
     }
-    if (!res.ok) {
-      let msg = `HTTP ${res.status}`;
-      try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) { /* non-JSON */ }
-      throw new Error(msg);
-    }
-    const blob = await res.blob();
-    const cd = res.headers.get("Content-Disposition") || "";
-    const m = /filename="?([^";]+)"?/i.exec(cd);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = m ? m[1] : "download";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
   },
 
   /**
@@ -147,19 +161,35 @@ const API = {
     let closed = false;
     let timer = null;
     let delay = 1500; // backoff after repeated failures (server down, device sleep)
+    let openedAt = 0;
 
     function open() {
       if (closed) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const tok = panelToken();
+      openedAt = 0;
       ws = new WebSocket(`${proto}://${location.host}${path}${tok ? `?token=${encodeURIComponent(tok)}` : ""}`);
-      ws.onopen = () => { delay = 1500; };
+      ws.onopen = () => { openedAt = Date.now(); };
       ws.onmessage = (e) => {
-        try { onEvent(JSON.parse(e.data)); } catch (_) { /* ignore */ }
+        let event;
+        try { event = JSON.parse(e.data); } catch (_) { return; }
+        if (!event || typeof event !== "object") return;
+        try { onEvent(event); } catch (err) { console.error("WebSocket event handler failed", err); }
       };
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         ws = null;
         if (!closed) {
+          // Only a connection that stayed up for a while resets backoff;
+          // accept-then-close loops must not get a fresh 1.5 s delay each time.
+          if (openedAt && Date.now() - openedAt >= 5000) delay = 1500;
+          // 1008 is an authentication/origin rejection, not a transient
+          // network failure. Retrying with the same credential would storm
+          // the server and could keep a revoked socket alive.
+          if (event.code === 1008) {
+            closed = true;
+            if (typeof refreshState === "function") refreshState();
+            return;
+          }
           timer = setTimeout(open, delay);
           delay = Math.min(delay * 2, 30000);
         }

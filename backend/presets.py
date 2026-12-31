@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ValidationError
 
+from .config import ensure_private_dir, write_text_private
 from .schema import LaunchSettings, Preset
 
 log = logging.getLogger("llama-monitor.presets")
@@ -21,7 +22,7 @@ log = logging.getLogger("llama-monitor.presets")
 class PresetStore:
     def __init__(self, root: Path) -> None:
         self._root = root
-        self._root.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self._root)
         # (#124) file name -> mtime signature of the last load failure;
         # keeps the warning-once-per-file invariant across repeated
         # (per-metrics-tick) get() calls on a broken active preset
@@ -176,7 +177,7 @@ class PresetStore:
         # "<id>.tmp" and could replace() each other's half-written file
         tmp = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
         try:
-            tmp.write_text(json.dumps(preset.model_dump(), indent=2) + "\n", encoding="utf-8")
+            write_text_private(tmp, json.dumps(preset.model_dump(), indent=2) + "\n")
             tmp.replace(path)
         finally:
             tmp.unlink(missing_ok=True)  # no-op after a successful replace

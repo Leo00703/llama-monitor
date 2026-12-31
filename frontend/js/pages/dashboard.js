@@ -58,7 +58,7 @@ const Dashboard = {
   async refreshPresets() {
     let data;
     try {
-      data = await API.get("/api/presets");
+      data = API.expectObject(await API.get("/api/presets"));
     } catch (e) {
       this.loaded = true; // fall back to the empty state; toast explains
       this.loadError = true;
@@ -146,7 +146,7 @@ const Dashboard = {
     // another device, the link cannot work — say so instead of a dead tab
     const loopback = /^(127\.|\[?::1\]?|localhost$)/i;
     a.title = (info.host && loopback.test(info.host) && !loopback.test(host))
-      ? `llama-server is bound to ${info2.host} — the chat UI is only reachable from the server's own machine`
+      ? `llama-server is bound to ${info.host} — the chat UI is only reachable from the server's own machine`
       : "Open the built-in llama.cpp chat UI (Llama Chat) in a new tab";
   },
 
@@ -252,12 +252,49 @@ const Dashboard = {
   // character works across all three, so the copy button offers a selector.
   SHELL_CONT: { cmd: "^", powershell: "`", bash: "\\" },
 
+  /* Quote one argv element for the selected shell. Every element is quoted,
+     including flags: quoting is removed by the shell and prevents a value
+     such as `--model;...` from becoming shell syntax. */
+  quoteArg(token, shell) {
+    const s = String(token ?? "");
+    if (s.includes("\0")) return null;
+    if (shell === "bash") {
+      if (/[\x00-\x1f\x7f]/.test(s)) {
+        // ANSI-C quoting keeps control characters on one physical line.
+        const escaped = Array.from(s, (ch) => {
+          const code = ch.charCodeAt(0);
+          if (ch === "\\") return "\\\\";
+          if (ch === "'") return "\\'";
+          if (ch === "\n") return "\\n";
+          if (ch === "\r") return "\\r";
+          if (ch === "\t") return "\\t";
+          if (code < 32 || code === 127) return `\\x${code.toString(16).padStart(2, "0")}`;
+          return ch;
+        }).join("");
+        return `$'${escaped}'`;
+      }
+      return `'${s.replace(/'/g, "'\"'\"'")}'`;
+    }
+    if (shell === "powershell") {
+      // Backtick is PowerShell's escape character; escape it first.
+      const escaped = s.replace(/`/g, "``")
+        .replace(/\$/g, "`$")
+        .replace(/"/g, '`"')
+        .replace(/\r/g, "`r")
+        .replace(/\n/g, "`n");
+      return `"${escaped}"`;
+    }
+    // cmd.exe expands %var% and !var! even inside double quotes, and has no
+    // universal interactive escaping for embedded quotes. Refuse those
+    // arguments instead of copying a command with different semantics.
+    if (/[%!"\r\n]/.test(s)) return null;
+    return `"${s}"`;
+  },
+
   /** Rebuild the paste-ready command from the last preview.
       One flag per line (a flag+value pair stays together), the selected
       shell's continuation character on every line except the last, so a
-      paste leaves ONE pending command and a single Enter starts the server.
-      Tokens use shell quoting (double quotes around tokens with spaces)
-      — NOT the display-only quoteForDisplay, since this text is meant to run. */
+      paste leaves ONE pending command and a single Enter starts the server. */
   copyCommand() {
     const p = this.lastPreview;
     if (!p || !p.exe) {
@@ -266,19 +303,21 @@ const Dashboard = {
     }
     const shell = document.getElementById("cmd-shell").value || "cmd";
     const cont = this.SHELL_CONT[shell] || "\\";
-    // Double-quote only tokens containing whitespace (the realistic case:
-    // paths with spaces). No \" escaping — that is bash-specific and
-    // wrong for cmd/PowerShell, and these tokens never hold a literal quote.
-    const quote = (t) => (t === "" ? '""' : /\s/.test(t) ? `"${t}"` : t);
+    const rawArgs = Array.isArray(p.args) ? p.args : [];
+    const exe = this.quoteArg(p.exe, shell);
+    const args = rawArgs.map((t) => this.quoteArg(t, shell));
+    if (exe === null || args.some((a) => a === null)) {
+      UI.toast(`this shell cannot safely represent every argument — choose bash or PowerShell`, "err");
+      return;
+    }
     // a flag = 1-2 dashes + a letter; a value like `-1` (dash + digit)
     // is NOT a flag, so `-np -1` stays on one line
-    const isFlag = (t) => /^-{1,2}[A-Za-z]/.test(t);
-    const lines = [quote(p.exe)];
-    const args = p.args;
+    const isFlag = (t) => /^-{1,2}[A-Za-z]/.test(String(t));
+    const lines = [exe];
     for (let i = 0; i < args.length; i++) {
-      let line = quote(args[i]);
-      if (isFlag(args[i]) && i + 1 < args.length && !isFlag(args[i + 1])) {
-        line += " " + quote(args[i + 1]);
+      let line = args[i];
+      if (isFlag(rawArgs[i]) && i + 1 < args.length && !isFlag(rawArgs[i + 1])) {
+        line += " " + args[i + 1];
         i++;
       }
       lines.push(line);

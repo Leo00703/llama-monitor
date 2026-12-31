@@ -7,6 +7,7 @@ const Update = (() => {
   let currentSha = "";
   let dismissedSha = "";
   let busy = false;
+  let generation = 0;
 
   // Restart chain on the panel host (old process exit → bootstrap merge →
   // relaunch, where the onefile exe re-extracts its bundle, antivirus
@@ -30,6 +31,10 @@ const Update = (() => {
   }
 
   function closeModal() {
+    // Closing the restart dialog is a bail-out, not just a visual hide.
+    // Invalidate the active wait so it cannot reload the page later.
+    generation += 1;
+    busy = false;
     overlay().hidden = true;
     // an update is still pending → let the user retry from the toast
     if (currentSha) toast().classList.remove("hidden");
@@ -41,11 +46,13 @@ const Update = (() => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
-      await fetch("/api/health", {
+      const res = await fetch("/api/health", {
         signal: ctrl.signal,
         headers: { Accept: "application/json" },
       });
-      return true;
+      if (!res.ok) return false;
+      const data = await res.json();
+      return data && data.ok === true;
     } catch (_) {
       return false;
     } finally {
@@ -79,7 +86,7 @@ const Update = (() => {
 
   async function check(force = false) {
     try {
-      const data = await API.get(`/api/update/check${force ? "?force=true" : ""}`);
+      const data = API.expectObject(await API.get(`/api/update/check${force ? "?force=true" : ""}`));
       maybeShow(data);
       return data;
     } catch (_) {
@@ -87,13 +94,14 @@ const Update = (() => {
     }
   }
 
-  async function waitPanelBack(timeoutMs = RESTART_TIMEOUT_MS, onTick = null) {
+  async function waitPanelBack(timeoutMs = RESTART_TIMEOUT_MS, onTick = null, isCurrent = () => true) {
     // The old panel dies (port closes) before the new one binds: wait for
     // the up → down → up transition.
     const t0 = Date.now();
     let up = await healthUp();
-    while (Date.now() - t0 < timeoutMs) {
+    while (Date.now() - t0 < timeoutMs && isCurrent()) {
       await sleep(1000);
+      if (!isCurrent()) return false;
       const now = await healthUp();
       if (onTick) onTick(Math.floor((Date.now() - t0) / 1000));
       if (up && now) continue; // still the old panel
@@ -106,6 +114,7 @@ const Update = (() => {
 
   async function apply() {
     if (busy) return;
+    const my = ++generation;
     busy = true;
     toast().classList.add("hidden");
     openModal({ title: "Updating llama-monitor…", status: "Applying update (git fast-forward)" });
@@ -115,6 +124,7 @@ const Update = (() => {
     } catch (_) {
       // expected: the server shuts down and may drop the response
     }
+    if (my !== generation) return;
     if (resp && resp.ok === false) {
       busy = false;
       openModal({ title: "Update failed", status: resp.error || "update failed", spinner: false, error: true, closable: true });
@@ -132,11 +142,13 @@ const Update = (() => {
       closable: true, // first launch after an update can be slow — allow bail-out
     });
     const ok = await waitPanelBack(RESTART_TIMEOUT_MS, (s) => {
+      if (my !== generation) return;
       const base = `Restarting the panel — it reopens automatically · ${s}s`;
       statusEl().textContent = s > SLOW_HINT_AFTER_S
         ? `${base} — first launch after an update is slow (the panel re-extracts its bundle); keep waiting`
         : base;
-    });
+    }, () => my === generation);
+    if (my !== generation) return;
     if (ok) location.reload();
     else {
       busy = false;

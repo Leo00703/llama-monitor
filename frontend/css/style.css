@@ -701,6 +701,16 @@ middle, fact foot (cores/GHz, GB, temp/power). */
    stat cells = prompt tok/s + draft acceptance, main area = context bar
    (neutral — capacity, not health — warn at >= 95%), slot list below */
 .metric-card--infer { min-height: 190px; }
+#metrics-grid .metric-card--infer { grid-column: 1 / -1; }
+.metric-card--infer .card-head { align-items: flex-start; flex-wrap: nowrap; }
+.metric-card--infer .infer-title {
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.metric-card--infer .infer-head-value { flex: 0 0 auto; margin-left: 8px; }
+#infer-state { overflow-wrap: anywhere; }
 
 .infer-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 /* preset's slot setting differs from the running server — needs a restart */
@@ -946,14 +956,12 @@ body.nav-locked { overflow: hidden; }
   .icon-btn { width: 38px; height: 38px; }
   .status-group {
     gap: 8px;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    min-width: 0;
   }
-  .status-group::-webkit-scrollbar { display: none; }
   .actions { flex-basis: 100%; gap: 8px; }
   .actions .btn { flex: 1; min-height: 40px; }
-  .error-label { max-width: 45vw; }
+  .error-label { max-width: 100%; overflow-wrap: anywhere; }
 
   .sidebar {
     position: fixed;
@@ -1030,7 +1038,7 @@ body.nav-locked { overflow: hidden; }
   .checkrow { gap: 10px 16px; }
   .form-head { flex-wrap: wrap; }
   .banner { font-size: 13px; }
-  .gen-tabs { overflow-x: auto; }
+  .gen-tabs { flex-wrap: wrap; overflow-x: visible; }
 
   #page-analytics .table {
     min-width: 0;

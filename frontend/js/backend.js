@@ -21,6 +21,8 @@ const Backend = {
   pollTimer: null,   // download-reconciliation poll (#59)
   pollT0: 0,         // when the current poll started — the poll is bounded (#86)
   pollErrors: 0,
+  pollInFlight: null,
+  pollGeneration: 0,
   downloadTag: "",
 
   init() {
@@ -90,7 +92,7 @@ const Backend = {
 
   async refresh(force = false) {
     try {
-      this.data = await API.get("/api/backend/versions");
+      this.data = API.expectObject(await API.get("/api/backend/versions"));
     } catch (e) {
       if (force) UI.toast(`backend update check failed: ${e}`, "err");
       return this.data;
@@ -423,69 +425,99 @@ const Backend = {
 
   startPoll(tag) {
     this.stopPoll();
+    const generation = ++this.pollGeneration;
+    this.pollInFlight = null;
     this.pollT0 = Date.now();
     this.pollErrors = 0;
-    this.pollTimer = setInterval(() => this.pollDownload(tag), 5000);
+    this.pollTimer = setInterval(() => this.pollDownload(tag, generation), 5000);
   },
 
   stopPoll() {
+    this.pollGeneration += 1;
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
   },
 
-  async pollDownload(tag) {
-    if (this.modalKind !== "progress" || !this.modalOpen) { this.stopPoll(); return; }
-    // The poll is the fallback for a lost WS message; when even it cannot
-    // resolve, hand the user a closable state instead of spinning (#86).
-    if (Date.now() - this.pollT0 > BE_POLL_MAX_MS) {
-      this.openModal({
-        kind: "progress",
-        title: `${tag} — still downloading`,
-        status: "Still running. You can close this dialog — the card keeps reporting the download and the build shows up in 'Update llama.cpp' when it is ready.",
-        spinner: false,
-        okLabel: "Close",
-        onDone: () => { this.closeModal(); this.refresh(); },
-      });
+  async pollDownload(tag, generation) {
+    if (generation !== this.pollGeneration || this.pollInFlight != null) return;
+    const active = this.downloading && this.downloadTag === tag;
+    if (!active || (this.modalKind && this.modalKind !== "progress")) {
+      this.stopPoll();
       return;
     }
-    let d;
-    try { d = await API.get("/api/backend/versions"); }
-    catch (e) {
-      if (++this.pollErrors >= BE_POLL_MAX_ERRORS) {
-        this.modalFail(`the panel stopped answering (${e}) — the download may still be running; reload the page to see its state`);
+    this.pollInFlight = generation;
+    try {
+      // The poll is the fallback for a lost WS message; when even it cannot
+      // resolve, hand the user a closable state instead of spinning (#86).
+      if (Date.now() - this.pollT0 > BE_POLL_MAX_MS) {
+        this.stopPoll();
+        if (this.modalOpen) {
+          this.openModal({
+            kind: "progress",
+            title: `${tag} — still downloading`,
+            status: "Still running. You can close this dialog — the card keeps reporting the download and the build shows up in 'Update llama.cpp' when it is ready.",
+            spinner: false,
+            okLabel: "Close",
+            onDone: () => { this.closeModal(); this.refresh(); },
+          });
+        } else {
+          this.downloading = false;
+          this.downloadTag = "";
+          this.refresh();
+        }
+        return;
       }
-      return;
-    }
-    // (#138) the token gate 401 / request guard 403 return {ok:false} JSON,
-    // which parseBody resolves (#105). Without this check a gated tick reads
-    // as "not downloading, not done" -> the wrong "download did not complete"
-    // diagnosis while the real download keeps running. Count it like a
-    // thrown error and surface the gate's own message.
-    if (!d || d.ok === false || d.downloading === undefined) {
-      if (++this.pollErrors >= BE_POLL_MAX_ERRORS) {
-        this.modalFail(`${(d && d.error) || "the panel did not answer the poll"} — the download may still be running; reload the page to see its state`);
+      let d;
+      try {
+        const response = await API.get("/api/backend/versions");
+        if (generation !== this.pollGeneration) return;
+        d = API.expectObject(response);
+      } catch (e) {
+        if (generation !== this.pollGeneration) return;
+        if (++this.pollErrors >= BE_POLL_MAX_ERRORS) {
+          this.modalFail(`the panel stopped answering (${e}) — the download may still be running; reload the page to see its state`);
+        }
+        return;
       }
-      return;
-    }
-    this.pollErrors = 0;
-    if (d.downloading) return;  // task still running — keep polling
-    this.stopPoll();
-    const pend = (d.settings || {}).pending || {};
-    // success = persisted pending "downloaded" for this tag, or the build
-    // dir now present in the storage folder (covers a manual download of a
-    // tag that isn't the channel target — pending may carry a different tag)
-    const done = (pend.state === "downloaded" && pend.tag === tag)
-      || (d.local || []).some((b) => b.tag === tag);
-    if (done) {
-      this.openModal({
-        kind: "progress",
-        title: `${tag} downloaded`,
-        status: "Downloaded — it is NOT installed yet. Open 'Update llama.cpp' and pick it to install.",
-        spinner: false,
-        okLabel: "Close",
-        onDone: () => { this.closeModal(); this.refresh(); },
-      });
-    } else {
-      this.modalFail(`the ${tag} download did not complete — try again (details in the panel log)`, "Download failed");
+      if (d.downloading === undefined) {
+        if (++this.pollErrors >= BE_POLL_MAX_ERRORS) {
+          this.modalFail("the panel did not answer the poll — the download may still be running; reload the page to see its state");
+        }
+        return;
+      }
+      this.pollErrors = 0;
+      if (d.downloading) return;  // task still running — keep polling
+      this.stopPoll();
+      const pend = (d.settings || {}).pending || {};
+      // success = persisted pending "downloaded" for this tag, or the build
+      // dir now present in the storage folder (covers a manual download of a
+      // tag that isn't the channel target — pending may carry a different tag)
+      const done = (pend.state === "downloaded" && pend.tag === tag)
+        || (d.local || []).some((b) => b.tag === tag);
+      const wasOpen = this.modalOpen;
+      this.downloading = false;
+      this.downloadTag = "";
+      if (done) {
+        if (wasOpen) {
+          this.openModal({
+            kind: "progress",
+            title: `${tag} downloaded`,
+            status: "Downloaded — it is NOT installed yet. Open 'Update llama.cpp' and pick it to install.",
+            spinner: false,
+            okLabel: "Close",
+            onDone: () => { this.closeModal(); this.refresh(); },
+          });
+        } else {
+          UI.toast(`${tag} downloaded — pick it in "Update llama.cpp" to install`, "ok");
+          this.refresh();
+        }
+      } else if (wasOpen) {
+        this.modalFail(`the ${tag} download did not complete — try again (details in the panel log)`, "Download failed");
+      } else {
+        UI.toast(`${tag} download did not complete — see the panel log`, "err");
+        this.refresh();
+      }
+    } finally {
+      if (this.pollInFlight === generation) this.pollInFlight = null;
     }
   },
 
@@ -681,7 +713,9 @@ const Backend = {
   /* ------------------------------------------------------------ modal */
 
   openModal({ kind, title, status, okLabel = "OK", onDone = null, spinner = null }) {
-    this.stopPoll();  // a fresh modal supersedes any reconciliation poll
+    // Progress updates must not cancel the reconciliation poll that drives
+    // them. Failure/confirmation modals supersede it instead.
+    if (kind !== "progress") this.stopPoll();
     this.modalOpen = true;
     this.modalKind = kind;
     this.modalOnDone = onDone;
@@ -717,27 +751,34 @@ const Backend = {
   },
 
   modalOk() {
+    const kind = this.modalKind;
     const fn = this.modalOnDone;
     this.modalOnDone = null;
     if (fn) fn();
+    // Failure dialogs have no navigation callback of their own; close them
+    // after refreshing instead of leaving a dead overlay open.
+    if (kind === "fail" && this.modalOpen && this.modalKind === "fail") this.closeModal();
   },
 
   modalCancel() {
     const wasDownloading = this.downloading;
+    const preserveTask = this.modalKind === "progress";
     this.modalOnDone = null;
-    this.closeModal();
+    this.closeModal(preserveTask);
     // Closing mid-download is a UI dismissal only — the backend task keeps
-    // running, so re-read the card to show its real state (#86)
+    // running and its generation-scoped poll continues in the background.
     if (wasDownloading) this.refresh();
   },
 
-  closeModal() {
-    this.stopPoll();
+  closeModal(preserveTask = false) {
+    if (!preserveTask) this.stopPoll();
     this.modalOpen = false;
     this.modalKind = "";
-    this.downloading = false;
-    this.applying = false;
-    this.downloadTag = "";
+    if (!preserveTask) {
+      this.downloading = false;
+      this.applying = false;
+      this.downloadTag = "";
+    }
     const ov = document.getElementById("be-modal-overlay");
     ov.hidden = true;
     ov.classList.remove("neutral");

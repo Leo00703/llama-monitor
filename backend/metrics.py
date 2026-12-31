@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -66,7 +67,11 @@ def parse_prometheus(text: str) -> dict[str, Optional[float]]:
         raw = found.get(key)
         if raw is None:
             raw = _find_any(text, candidates)
-        result[key] = float(raw) if raw is not None else None
+        try:
+            value = float(raw) if raw is not None else None
+        except (TypeError, ValueError, OverflowError):
+            value = None
+        result[key] = value if value is not None and math.isfinite(value) else None
     return result
 
 
@@ -80,8 +85,19 @@ def _find_any(text: str, candidates: tuple[str, ...]) -> Optional[str]:
 
 def _to_float(value: str) -> Optional[float]:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _parse_int(value: Any) -> Optional[int]:
+    """Parse a telemetry integer, returning None for malformed values."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -379,42 +395,58 @@ class MetricsCollector:
         n_prompt_sum = 0
         have_decoded = False
         if sres.status_code == 200:
-            with contextlib.suppress(ValueError):
-                for s in sres.json():
-                    if not isinstance(s, dict):
-                        continue
-                    n_ctx = int(s.get("n_ctx") or 0)
-                    busy = bool(s.get("is_processing"))
-                    n_prompt = int(s.get("n_prompt_tokens") or 0)
-                    nt = s.get("next_token")
-                    if isinstance(nt, list) and nt and isinstance(nt[0], dict):
-                        # current llama.cpp wraps next_token as a one-element
-                        # array (server-context.cpp to_json); older builds
-                        # return the object directly — accept both (#195)
-                        nt = nt[0]
-                    n_decoded = int(nt.get("n_decoded") or 0) if isinstance(nt, dict) else None
-                    # n_prompt_tokens persists after the request finishes (the
-                    # server keeps the last value), so report it even when idle.
-                    used = min(n_prompt, n_ctx)
-                    if n_decoded is not None:
-                        have_decoded = True
-                        n_decoded_sum += n_decoded
-                    n_prompt_sum += n_prompt
-                    ctx_total += n_ctx
-                    ctx_used += used
-                    slots.append(
-                        {
-                            "id": int(s.get("id") or 0),
-                            "busy": busy,
-                            "speculative": bool(s.get("speculative")),
-                            "n_ctx": n_ctx,
-                            "used": used,
-                        }
-                    )
+            try:
+                slot_payload = sres.json()
+            except (TypeError, ValueError):
+                slot_payload = []
+            if not isinstance(slot_payload, list):
+                slot_payload = []
+            for s in slot_payload:
+                if not isinstance(s, dict):
+                    continue
+                raw_ctx = _parse_int(s.get("n_ctx"))
+                raw_prompt = _parse_int(s.get("n_prompt_tokens"))
+                raw_id = _parse_int(s.get("id"))
+                # A partially malformed record must not contribute a fake
+                # zero baseline (which would create a huge delta next tick).
+                if raw_ctx is None or raw_prompt is None or raw_id is None:
+                    continue
+                n_ctx = max(0, raw_ctx)
+                n_prompt = max(0, raw_prompt)
+                busy = s.get("is_processing") is True or s.get("is_processing") == 1
+                nt = s.get("next_token")
+                if isinstance(nt, list) and nt and isinstance(nt[0], dict):
+                    # current llama.cpp wraps next_token as a one-element
+                    # array (server-context.cpp to_json); older builds
+                    # return the object directly — accept both (#195)
+                    nt = nt[0]
+                raw_decoded = _parse_int(nt.get("n_decoded")) if isinstance(nt, dict) else None
+                n_decoded = max(0, raw_decoded) if raw_decoded is not None else None
+                # n_prompt_tokens is the slot's current token count: current
+                # llama.cpp appends generated tokens to its prompt/token list,
+                # so n_decoded is a separate rate counter, not extra context.
+                # The value persists after a request, so report it when idle.
+                used = min(n_prompt, n_ctx)
+                if n_decoded is not None:
+                    have_decoded = True
+                    n_decoded_sum += n_decoded
+                n_prompt_sum += n_prompt
+                ctx_total += n_ctx
+                ctx_used += used
+                slots.append(
+                    {
+                        "id": max(0, raw_id),
+                        "busy": busy,
+                        "speculative": s.get("speculative") is True or s.get("speculative") == 1,
+                        "n_ctx": n_ctx,
+                        "used": used,
+                    }
+                )
 
         prev = self._baseline
         dt = now - prev["ts"] if prev is not None and prev.get("port") == port else 0.0
-        if dt > 0.2 and have_decoded and prev.get("n_decoded") is not None:
+        if (dt > 0.2 and have_decoded and prev.get("n_decoded") is not None
+                and prev.get("n_prompt") is not None):
             # Live slot-based rates. Recent llama.cpp only updates the
             # /metrics token counters when a request completes, so they read
             # 0 while generating. /slots exposes per-slot progress instead:
@@ -432,6 +464,7 @@ class MetricsCollector:
             and gen_tokens is not None
             and prev is not None
             and prev.get("prompt_tokens") is not None
+            and prev.get("gen_tokens") is not None
             and prompt_tokens >= prev["prompt_tokens"]
             and gen_tokens >= prev["gen_tokens"]
         ):

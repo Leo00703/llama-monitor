@@ -19,15 +19,18 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import ipaddress
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 log = logging.getLogger("llama-monitor.config")
 
@@ -66,6 +69,26 @@ _override = os.environ.get("LLAMA_MONITOR_DATA", "").strip()
 DATA_DIR = Path(_override).expanduser() if _override else default_data_dir()
 CONFIG_PATH = DATA_DIR / "config.json"
 PRESETS_DIR = DATA_DIR / "presets"
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create an app-data directory and keep it owner-only on POSIX."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            log.warning("could not restrict application data directory permissions")
+
+
+def write_text_private(path: Path, text: str) -> None:
+    """Atomically-writeable temp file with owner-only POSIX permissions."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if os.name != "nt":
+        path.chmod(0o600)
 
 
 def normalize_path_str(value: str) -> str:
@@ -126,7 +149,7 @@ def migrate_legacy_data() -> None:
     warning — this function never deletes data it cannot verify.
     """
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(DATA_DIR)
     except OSError as exc:
         raise RuntimeError(f"cannot create data directory {DATA_DIR}: {exc}") from exc
 
@@ -234,6 +257,12 @@ class PanelSettings(BaseModel):
     @classmethod
     def _normalize_paths(cls, v):  # canonical stored value (#84)
         return normalize_path_str(v) if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def _tls_pair(self):
+        if bool(self.tls_cert.strip()) != bool(self.tls_key.strip()):
+            raise ValueError("TLS certificate and key must be configured together")
+        return self
 
 
 class LlamaBackendPending(BaseModel):
@@ -343,15 +372,30 @@ def resolve_exe_path(exe: str) -> Optional[str]:
     return None
 
 
+def _ps_single_quote(value: str) -> str:
+    """Quote data for a fixed PowerShell -Command script."""
+    if "\0" in value:
+        raise ValueError("NUL is not valid in a launch path or argument")
+    return "'" + value.replace("'", "''") + "'"
+
+
 def spawn_argv(exe: str, *args: str) -> list[str]:
     """Build the argv used to launch the server executable.
 
-    Windows' CreateProcess cannot execute .bat/.cmd files directly
-    (it fails with WinError 5, "access denied"), so batch wrappers are
-    routed through cmd.exe. Plain executables are returned unchanged.
+    Windows' CreateProcess cannot execute .bat/.cmd files directly. A fixed
+    PowerShell launcher receives the batch path and argv as quoted data and
+    splats the resulting array; untrusted values are never interpolated into
+    a cmd.exe command line, where `&` and other metacharacters could run a
+    second command. Plain executables are returned unchanged.
     """
-    if exe.lower().endswith((".bat", ".cmd")):
-        return ["cmd.exe", "/c", exe, *args]
+    if os.name == "nt" and exe.lower().endswith((".bat", ".cmd")):
+        payload = json.dumps(list(args), ensure_ascii=True)
+        script = (
+            f"$bat = {_ps_single_quote(exe)}; "
+            f"$argv = @(ConvertFrom-Json -InputObject {_ps_single_quote(payload)}); "
+            "& $bat @argv; exit $LASTEXITCODE"
+        )
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
     return [exe, *args]
 
 
@@ -383,6 +427,83 @@ def server_client_host(bind: str | None) -> str:
         return "127.0.0.1"
     h = (bind or "").strip().strip("[]")
     return f"[{h}]" if ":" in h else h
+
+
+def _canonical_ip(value: str):
+    value = value.strip().strip("[]").split("%", 1)[0]
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+@lru_cache(maxsize=1)
+def _local_interface_ips() -> frozenset[str]:
+    """Canonical addresses assigned to this machine's network interfaces."""
+    import psutil
+
+    found: set[str] = set()
+    try:
+        interfaces = psutil.net_if_addrs()
+    except (OSError, psutil.Error):
+        return frozenset()
+    for addresses in interfaces.values():
+        for address in addresses:
+            try:
+                found.add(str(_canonical_ip(address.address)))
+            except (ValueError, AttributeError):
+                continue
+    return frozenset(found)
+
+
+def _is_local_ip(ip) -> bool:
+    return bool(ip.is_loopback or ip.is_unspecified or str(ip) in _local_interface_ips())
+
+
+def is_local_host(host: str) -> bool:
+    """Whether a bind/proxy host can only refer to this machine.
+
+    Wildcard and loopback binds are allowed. A specific NIC address or a
+    hostname is allowed only when every resolved address belongs to a local
+    interface; private/remote addresses are not trusted by heuristic.
+    """
+    if not isinstance(host, str):
+        return False
+    value = host.strip()
+    if not value or value.lower() == "localhost" or value in ("0.0.0.0", "::"):
+        return True
+    if any(c in value for c in ("/", "@", "?", "#")) or "://" in value:
+        return False
+    if value.startswith("[") and not value.endswith("]"):
+        return False
+    try:
+        return _is_local_ip(_canonical_ip(value))
+    except ValueError:
+        pass
+    # Hostnames are accepted only when they resolve exclusively locally.
+    if ":" in value or any(c.isspace() for c in value):
+        return False
+    try:
+        infos = socket.getaddrinfo(value, None, type=socket.SOCK_STREAM)
+    except (OSError, socket.gaierror):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            if not _is_local_ip(_canonical_ip(info[4][0])):
+                return False
+        except (ValueError, IndexError, TypeError):
+            return False
+    return True
+
+
+def validate_local_host(host: str) -> str:
+    if not is_local_host(host):
+        raise ValueError(
+            "server host must be loopback, a wildcard bind, or a local interface address"
+        )
+    return host
 
 
 def onefile_relaunch_env() -> dict[str, str]:
@@ -450,7 +571,7 @@ def save_config(cfg: AppConfig) -> None:
         f"config.json.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     with _save_lock:
         try:
-            tmp.write_text(payload, encoding="utf-8")
+            write_text_private(tmp, payload)
             # Windows: an open destination handle without share-delete
             # (Defender scanning the fresh rename, an editor, another
             # Python >= 3.13 reader) makes the replace fail with Access

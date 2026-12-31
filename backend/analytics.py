@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -20,6 +21,8 @@ from contextlib import contextmanager
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from .config import ensure_private_dir
 
 log = logging.getLogger("llama-monitor.analytics")
 
@@ -300,13 +303,15 @@ class AnalyticsStore:
     """SQLite-backed per-request history with range aggregations."""
 
     def __init__(self, db_path: Path) -> None:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(db_path.parent)
         self._path = str(db_path)
         with self._conn() as conn:
             conn.execute(_SCHEMA)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_gen_ts ON generation_records(ts)")
             conn.execute(_FAILED_SCHEMA)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_failed_ts ON failed_requests(ts)")
+        if os.name != "nt":
+            db_path.chmod(0o600)
         # range_name -> (start_bucket, max_ts, count, rows); see _fetch()
         self._fetch_cache: dict[str, tuple] = {}
         self._fetch_lock = threading.Lock()

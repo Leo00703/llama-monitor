@@ -2,6 +2,18 @@
 
 /* llama-monitor — settings page: executable, models root, panel ports */
 
+function settingNumber(value, fallback = 0, digits = 6) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(fallback);
+  const fixed = n.toFixed(digits);
+  return fixed.includes(".") ? fixed.replace(/\.?0+$/, "") : fixed;
+}
+
+function nonNegativeNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 const Settings = {
   llamaBackend: null,
   dashboard: null,
@@ -43,7 +55,7 @@ const Settings = {
 
   async load() {
     try {
-      const cfg = await API.get("/api/config");
+      const cfg = API.expectObject(await API.get("/api/config"));
       document.getElementById("set-exe").value = cfg.llama_server_exe || "";
       document.getElementById("set-root").value = cfg.models_root || "";
       document.getElementById("set-port").value = cfg.default_server_port || 9931;
@@ -53,8 +65,8 @@ const Settings = {
       document.getElementById("set-ptoken").value = panel.token || "";
       document.getElementById("set-tlscert").value = panel.tls_cert || "";
       document.getElementById("set-tlskey").value = panel.tls_key || "";
-      document.getElementById("set-energy-price").value = cfg.energy_price_eur_kwh ?? 0.2;
-      document.getElementById("set-energy-overhead").value = cfg.energy_overhead_w ?? 0;
+      document.getElementById("set-energy-price").value = settingNumber(cfg.energy_price_eur_kwh ?? 0.2, 0.2);
+      document.getElementById("set-energy-overhead").value = settingNumber(cfg.energy_overhead_w ?? 0, 0, 3);
       document.getElementById("set-datadir").textContent = cfg.data_dir
         ? `Data (config, presets, analytics history) is stored in: ${cfg.data_dir}`
         : "";
@@ -179,8 +191,8 @@ const Settings = {
         tls_cert: P(val("set-tlscert")),
         tls_key: P(val("set-tlskey")),
       },
-      energy_price_eur_kwh: parseFloat(document.getElementById("set-energy-price").value) || 0,
-      energy_overhead_w: parseFloat(document.getElementById("set-energy-overhead").value) || 0,
+      energy_price_eur_kwh: nonNegativeNumber(document.getElementById("set-energy-price").value),
+      energy_overhead_w: nonNegativeNumber(document.getElementById("set-energy-overhead").value),
     };
     if (this.llamaBackend) {
       // nested model: send the FULL object (last_check/pending preserved

@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette._utils import get_route_path
 from pydantic import BaseModel, Field, ValidationError
 
 import httpx
@@ -43,6 +44,7 @@ from .config import (
     LlamaBackendSettings,
     load_config,
     save_config,
+    validate_local_host,
 )
 from . import backend_update
 from .browse import browse_directory, validate_paths
@@ -51,7 +53,13 @@ from .metrics import MetricsCollector, run_nvidia_smi
 from .models import list_models
 from .process import LlamaServerManager, WS_INIT_LOG_LIMIT
 from .presets import PresetStore
-from .proxy import INJECT_PATHS, ProxyOffline, ServerProxy
+from .proxy import (
+    INJECT_PATHS,
+    ProxyOffline,
+    ProxyResponseTooLarge,
+    ServerProxy,
+    read_bounded_bytes,
+)
 from .schema import LaunchSettings, Preset, SPEC_TYPES
 from . import update as app_update
 
@@ -326,6 +334,7 @@ def _model_from_args(args: list[str]) -> str:
 
 
 SLOW_REQUEST_SECONDS = 5.0
+MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024
 # wait between scheduled llama.cpp release checks after a failed one (be_loop)
 BE_CHECK_RETRY_SECONDS = 900.0
 
@@ -374,7 +383,7 @@ class PanelTokenGate:
     async def __call__(self, scope, receive, send) -> None:
         token = (self.get_config().panel.token or "").strip()
         if token and scope["type"] in ("http", "websocket") \
-                and _protected_path(scope.get("path", "")):
+                and _protected_path(get_route_path(scope)):
             if scope["type"] == "websocket":
                 given = (parse_qs(scope.get("query_string", b"").decode("latin-1"))
                          .get("token") or [""])[0].encode("utf-8")
@@ -506,7 +515,7 @@ class PanelRequestGuard:
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] in ("http", "websocket") \
-                and _protected_path(scope.get("path", "")):
+                and _protected_path(get_route_path(scope)):
             headers = {k.lower(): v for k, v in scope.get("headers", [])}
             host, host_port = _split_host_port(
                 headers.get(b"host", b"").decode("latin-1"))
@@ -545,8 +554,60 @@ class PanelRequestGuard:
         await self.app(scope, receive, send)
 
 
+class PanelTransportGuard:
+    """Never serve a TLS-configured panel over a plaintext ASGI transport.
+
+    ``python -m uvicorn backend.main:app`` does not read PanelSettings, so
+    certificate paths alone cannot protect that launch path. This outer
+    middleware makes the saved TLS setting authoritative even there; the
+    config-aware ``python -m backend`` launcher additionally enables TLS.
+    """
+
+    def __init__(self, app, get_config) -> None:
+        self.app = app
+        self.get_config = get_config
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            tls_configured = bool(self.get_config().panel.tls_cert.strip())
+            scheme = scope.get("scheme", "")
+            secure = scheme == "https" or (
+                scope["type"] == "websocket" and scheme == "wss")
+            client = scope.get("client") or (None, None)
+            client_host = str(client[0] or "").split("%", 1)[0].strip("[]")
+            remote_client = bool(client_host) and not _is_loopback_host(client_host)
+            # A direct uvicorn command can override panel.host. Reject a
+            # remote plaintext client even if the saved bind was loopback;
+            # a TLS-terminating reverse proxy remains a supported HTTPS case.
+            if not secure and (tls_configured or remote_client):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    body = json.dumps({
+                        "ok": False,
+                        "error": "HTTPS is required for this panel connection",
+                    }).encode()
+                    await send({
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode()),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app() -> FastAPI:
     config: AppConfig = load_config()
+    if (not _is_loopback_host(config.panel.host)
+            and not (config.panel.tls_cert.strip() and config.panel.tls_key.strip())):
+        raise RuntimeError(
+            "non-loopback panel binding requires both panel.tls_cert and panel.tls_key; "
+            "refusing to expose the panel token over plaintext HTTP"
+        )
     manager = LlamaServerManager(lambda: config)
     store = PresetStore(PRESETS_DIR)
     analytics = AnalyticsStore(DATA_DIR / "analytics.db")
@@ -648,9 +709,20 @@ def create_app() -> FastAPI:
         preset = store.get(preset_id)
         return preset.launch.model_dump() if preset else None
 
+    def _current_launch() -> Optional[dict[str, Any]]:
+        # A panel-owned process keeps the exact launch snapshot it was
+        # started with. Editing a preset afterwards must not change the
+        # upstream host, API key, or generation defaults mid-stream.
+        snapshot = manager.launch_snapshot
+        if snapshot is not None:
+            return snapshot
+        # Adopted external servers have unknown args; retain the documented
+        # active-preset fallback for their best-effort reach information.
+        return _launch_for(manager.preset_id or config.active_preset_id)
+
     proxy = ServerProxy(
         get_port=manager.current_port,
-        get_launch=lambda: _launch_for(manager.preset_id or config.active_preset_id),
+        get_launch=_current_launch,
     )
     # After the proxy: the /metrics + /slots polls must carry the preset's
     # API key too, or every poll 401s under --api-key (#99).
@@ -731,9 +803,11 @@ def create_app() -> FastAPI:
     # (#92) Registered last-but-one: the token check runs before any
     # route or the static mount sees the request.
     app.add_middleware(PanelTokenGate, get_config=lambda: config)
-    # (#93) Outermost: reject rebinding/foreign-origin requests before the
-    # token gate even spends a compare_digest on them.
+    # (#93) Reject rebinding/foreign-origin requests before the token gate
+    # even spends a compare_digest on them.
     app.add_middleware(PanelRequestGuard, get_config=lambda: config)
+    # Outermost transport check: a direct uvicorn launch cannot bypass TLS.
+    app.add_middleware(PanelTransportGuard, get_config=lambda: config)
     if config.panel.token.strip():
         manager.note("[panel] panel token enforced on /api, /proxy and /ws")
     elif not _is_loopback_host(config.panel.host):
@@ -752,6 +826,10 @@ def create_app() -> FastAPI:
         preset = store.get(preset_id)
         if preset is None:
             return {"ok": False, "args": [], "warnings": [], "errors": [f"preset '{preset_id}' not found"]}
+        try:
+            validate_local_host(preset.launch.host)
+        except ValueError as exc:
+            return {"ok": False, "args": [], "warnings": [], "errors": [str(exc)]}
 
         models_root = config.model_root()
         # GPU count for setting validation (tensor-split / main-gpu range).
@@ -1148,9 +1226,11 @@ def create_app() -> FastAPI:
             res["note"] = ("the running external server keeps the old build "
                            "until it is restarted manually")
         elif preset_id:
+            preset = store.get(preset_id)
+            launch_snapshot = preset.launch.model_dump() if preset else None
             prepared = await prepare_launch(preset_id)
             if prepared["ok"]:
-                start = await manager.start(prepared["args"])
+                start = await manager.start(prepared["args"], launch=launch_snapshot)
                 if start.get("ok"):
                     manager.set_preset_id(preset_id)
                     proxy.invalidate_props_cache()
@@ -1464,11 +1544,17 @@ def create_app() -> FastAPI:
         (#99). Named-key addition: the tray reads only what it needs."""
         if snap["state"] not in ("running", "external"):
             return {"router": False, "router_autoload": True}
-        args = manager.launch_args
-        if args:
-            return {"router": any(t in ("--models-dir", "--models-preset")
-                                  for t in args),
+        if manager.owns_child:
+            args = manager.launch_args
+            router = any(
+                t in ("--models-dir", "--models-preset")
+                or t.startswith(("--models-dir=", "--models-preset="))
+                for t in args
+            )
+            return {"router": router,
                     "router_autoload": "--no-models-autoload" not in args}
+        # An adopted external server has unknown args. Only then use the
+        # active preset fallback; never reuse a stopped owned server's args.
         launch = _launch_for(manager.preset_id or config.active_preset_id) or {}
         return {"router": bool(str(launch.get("models_dir") or "").strip()
                                or str(launch.get("models_preset") or "").strip()),
@@ -1488,7 +1574,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/server/start")
     async def server_start(body: StartRequest) -> dict:
+        launch_snapshot = None
         if body.preset_id:
+            preset = store.get(body.preset_id)
+            if preset is not None:
+                launch_snapshot = preset.launch.model_dump()
             prepared = await prepare_launch(body.preset_id)
             if not prepared["ok"]:
                 return prepared
@@ -1496,10 +1586,18 @@ def create_app() -> FastAPI:
             response_extra = {"warnings": prepared["warnings"]}
         else:
             args = body.args
+            # Raw argv has no semantic generation defaults. The manager adds
+            # the host/port/API key parsed from these actual arguments.
+            launch_snapshot = {}
             response_extra = {}
-        result = await manager.start(args)
+        result = await manager.start(args, launch=launch_snapshot)
         if result.get("ok"):
-            manager.set_preset_id(body.preset_id or None)
+            if result.get("state") in ("starting", "running"):
+                manager.set_preset_id(body.preset_id or None)
+            else:
+                # An adopted external server's argv is unknown; never attach
+                # the requested preset's credentials to it.
+                manager.set_preset_id(None)
             proxy.invalidate_props_cache()
         result.update(response_extra)
         return result
@@ -1513,20 +1611,37 @@ def create_app() -> FastAPI:
 
     @app.post("/api/server/restart")
     async def server_restart(body: StartRequest | None = None) -> dict:
+        explicit_launch = bool(body and (body.preset_id or body.args))
+        launch_snapshot = None
         if body and body.preset_id:
+            preset = store.get(body.preset_id)
+            launch_snapshot = preset.launch.model_dump() if preset is not None else None
             prepared = await prepare_launch(body.preset_id)
             if not prepared["ok"]:
                 return prepared
             args = prepared["args"]
             response_extra = {"warnings": prepared["warnings"]}
-        else:
-            args = (body.args if body and body.args else None)
+        elif body and body.args:
+            args = body.args
+            launch_snapshot = {}  # raw argv has no semantic preset defaults
             response_extra = {}
-        result = await manager.restart(args)
+        else:
+            # No body/argv means a plain restart: manager.restart reuses the
+            # previous argv, semantic snapshot, and preset ID.
+            args = None
+            response_extra = {}
+        result = await manager.restart(
+            args, launch=launch_snapshot if explicit_launch else None)
         tracker.reset()
         live_log.invalidate()
         if result.get("ok"):
-            manager.set_preset_id((body.preset_id if body and body.preset_id else None))
+            if result.get("state") not in ("starting", "running"):
+                manager.set_preset_id(None)
+            elif body and body.preset_id:
+                manager.set_preset_id(body.preset_id)
+            elif body and body.args:
+                manager.set_preset_id(None)
+            # A plain restart keeps the ID restored by manager.restart().
             proxy.invalidate_props_cache()
         result.update(response_extra)
         return result
@@ -1554,8 +1669,11 @@ def create_app() -> FastAPI:
                                 status_code=502)
         if 200 <= status < 300:
             try:
+                # Router endpoints have used different JSON shapes over time
+                # (notably {"data": [...]} for /models). Preserve the upstream
+                # payload; only malformed JSON is a panel error.
                 return JSONResponse(json.loads(content or b"null"))
-            except ValueError:
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 return JSONResponse({"ok": False,
                                      "error": "server answered non-JSON"},
                                     status_code=502)
@@ -1565,12 +1683,13 @@ def create_app() -> FastAPI:
         # instead of a generic error.
         msg = ""
         try:
-            err = (json.loads(content or b"null") or {}).get("error")
+            parsed = json.loads(content or b"null")
+            err = parsed.get("error") if isinstance(parsed, dict) else None
             if isinstance(err, dict):
                 msg = str(err.get("message") or "")
             elif isinstance(err, str):
                 msg = err
-        except ValueError:
+        except (ValueError, UnicodeDecodeError, RecursionError):
             pass
         if not msg:
             msg = content[:200].decode("utf-8", "replace").strip()
@@ -1639,24 +1758,59 @@ def create_app() -> FastAPI:
         client: Optional[httpx.AsyncClient] = None
         resp: Optional[httpx.Response] = None
         backoff = ROUTER_SSE_TICK
+        retry_at = 0.0
+
+        async def cleanup() -> None:
+            nonlocal reader, client, resp
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            if resp is not None:
+                with suppress(Exception):
+                    await resp.aclose()
+            if client is not None:
+                with suppress(Exception):
+                    await client.aclose()
+            reader = client = resp = None
+
         try:
             while True:
-                await asyncio.sleep(ROUTER_SSE_TICK)
+                if reader is not None and reader.done():
+                    clean = False
+                    try:
+                        clean = bool(reader.result())
+                    except (asyncio.CancelledError, Exception):
+                        clean = False
+                    await cleanup()
+                    if clean:
+                        backoff = ROUTER_SSE_TICK
+                        retry_at = 0.0
+                    else:
+                        backoff = min(max(backoff * 2, ROUTER_SSE_TICK * 2),
+                                      ROUTER_SSE_BACKOFF_MAX)
+                        retry_at = time.monotonic() + backoff
+
                 try:
                     want = _router_info(manager.snapshot())["router"]
                     base = proxy.base_url()
                 except Exception:
                     want, base = False, None
-                if not want:
-                    reader, client, resp = None, None, None
+                if not want or not base:
+                    await cleanup()
                     backoff = ROUTER_SSE_TICK
+                    retry_at = 0.0
+                    await asyncio.sleep(ROUTER_SSE_TICK)
                     continue
-                if reader is not None and not reader.done():
-                    backoff = ROUTER_SSE_TICK
+                if reader is not None:
+                    # The connection is healthy; poll for its termination
+                    # without letting a previous backoff delay shutdown.
+                    await asyncio.sleep(ROUTER_SSE_TICK)
                     continue
-                if not base:
+
+                now = time.monotonic()
+                if now < retry_at:
+                    await asyncio.sleep(min(ROUTER_SSE_TICK, retry_at - now))
                     continue
-                reader = client = resp = None  # a finished reader leaves nothing to clean
                 try:
                     client = httpx.AsyncClient(
                         timeout=httpx.Timeout(None, connect=10.0))
@@ -1666,34 +1820,29 @@ def create_app() -> FastAPI:
                             headers=proxy.auth_header()),
                         stream=True)
                     if resp.status_code != 200:
-                        # 404 = build without the SSE endpoint: back off
-                        # long, the REST list still works
-                        backoff = (60.0 if resp.status_code == 404
-                                   else ROUTER_SSE_BACKOFF_MAX)
-                        await resp.aclose()
-                        client, resp = None, None
+                        # 404 = build without the SSE endpoint: back off long;
+                        # other HTTP failures use the bounded exponential path.
+                        backoff = (60.0 if resp.status_code == 404 else
+                                   min(max(backoff * 2, ROUTER_SSE_TICK * 2),
+                                       ROUTER_SSE_BACKOFF_MAX))
+                        retry_at = time.monotonic() + backoff
+                        await cleanup()
                         continue
                     reader = _spawn(_router_sse_read(resp, client))
-                    backoff = ROUTER_SSE_TICK
                 except (httpx.HTTPError, OSError):
-                    if resp is not None:
-                        with suppress(Exception):
-                            await resp.aclose()
-                    if client is not None:
-                        await client.aclose()
-                    backoff = min(backoff * 2, ROUTER_SSE_BACKOFF_MAX)
+                    backoff = min(max(backoff * 2, ROUTER_SSE_TICK * 2),
+                                  ROUTER_SSE_BACKOFF_MAX)
+                    retry_at = time.monotonic() + backoff
+                    await cleanup()
+                await asyncio.sleep(ROUTER_SSE_TICK)
         finally:
-            if reader is not None:
-                reader.cancel()
-            if resp is not None:
-                with suppress(Exception):
-                    await resp.aclose()
-            if client is not None:
-                await client.aclose()
+            await cleanup()
 
     @staticmethod
     async def _router_sse_read(resp: httpx.Response,
-                               client: httpx.AsyncClient) -> None:
+                               client: httpx.AsyncClient) -> bool:
+        """Relay SSE frames; return False when the stream failed."""
+        clean = False
         try:
             async for line in resp.aiter_lines():
                 line = line.strip()
@@ -1701,16 +1850,20 @@ def create_app() -> FastAPI:
                     continue
                 try:
                     payload = json.loads(line[len("data:"):].strip())
-                except ValueError:
+                except (ValueError, UnicodeDecodeError, RecursionError):
                     continue
                 if isinstance(payload, dict):
                     manager.broadcast({"type": "router.event",
                                        "data": payload})
+            clean = True
         except (httpx.HTTPError, asyncio.IncompleteReadError):
-            pass  # the supervisor reconnects on its next tick
+            pass
         finally:
             with suppress(Exception):
+                await resp.aclose()
+            with suppress(Exception):
                 await client.aclose()
+        return clean
 
     # ------------------------------------------------------------------
     # REST: config
@@ -1750,6 +1903,12 @@ def create_app() -> FastAPI:
             return {"ok": False, "error":
                     "panel token must be printable ASCII (no spaces) — "
                     "browsers cannot send non-ASCII header values"}
+        if (not _is_loopback_host(new_config.panel.host)
+                and not (new_config.panel.tls_cert.strip()
+                         and new_config.panel.tls_key.strip())):
+            return {"ok": False, "error":
+                    "non-loopback panel binding requires both TLS certificate and key"}
+        token_changed = new_config.panel.token != config.panel.token
         # Merge only the keys present in the body: partial clients (e.g. the
         # settings page, which never sends active_preset_id) must not reset
         # fields they didn't submit — a full-replace wiped the active preset.
@@ -1758,6 +1917,11 @@ def create_app() -> FastAPI:
                 continue
             setattr(config, name, getattr(new_config, name))
         save_config(config)
+        if token_changed:
+            # Existing WS handshakes were authorized with the old token.
+            # Wake their queues so ws_logs can close them instead of leaving
+            # a revoked socket streaming logs and metrics indefinitely.
+            manager.broadcast({"type": "auth.changed"})
         return {"ok": True, "config": config.model_dump()}
 
     # ------------------------------------------------------------------
@@ -1797,6 +1961,10 @@ def create_app() -> FastAPI:
     @app.post("/api/presets")
     async def presets_create(body: PresetRequest) -> dict:
         launch = body.launch or LaunchSettings()
+        try:
+            validate_local_host(launch.host)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         preset = store.create(body.name or "New preset", launch)
         if body.generation is not None:
             preset.launch.generation = body.generation
@@ -1808,6 +1976,11 @@ def create_app() -> FastAPI:
 
     @app.put("/api/presets/{preset_id}")
     async def presets_update(preset_id: str, body: PresetRequest) -> dict:
+        if body.launch is not None:
+            try:
+                validate_local_host(body.launch.host)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         preset = store.update(
             preset_id,
             name=body.name,
@@ -1983,11 +2156,18 @@ def create_app() -> FastAPI:
             await _warn_key_withheld()
         body: Optional[dict[str, Any]] = None
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            raw = await request.body()
+            chunks = []
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_PROXY_BODY_BYTES:
+                    return JSONResponse({"error": "request body too large"}, status_code=413)
+                chunks.append(chunk)
+            raw = b"".join(chunks)
             if raw:
                 try:
                     body = json.loads(raw)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
                     if path.lstrip("/") in INJECT_PATHS:
                         _record_failure(400, path)
                     return JSONResponse({"error": "invalid JSON body"}, status_code=400)
@@ -2016,7 +2196,7 @@ def create_app() -> FastAPI:
                 status, out_headers, body_iter = await proxy.stream(
                     request.method, path, body, headers, query, inject_key)
                 if status >= 400:
-                    content = b"".join([c async for c in body_iter])
+                    content = await read_bounded_bytes(body_iter)
                     if is_generation:
                         _record_failure(status, path)
                     return Response(content=content, status_code=status,
@@ -2033,6 +2213,10 @@ def create_app() -> FastAPI:
             if is_generation and status >= 400:
                 _record_failure(status, path)
             return Response(content=content, status_code=status, headers=out_headers)
+        except ProxyResponseTooLarge as exc:
+            if is_generation:
+                _record_failure(413, path)
+            return JSONResponse({"error": str(exc)}, status_code=413)
         except ProxyOffline as exc:
             if is_generation:
                 _record_failure(503, path)
@@ -2096,12 +2280,19 @@ def create_app() -> FastAPI:
 
     @app.websocket("/ws/logs")
     async def ws_logs(ws: WebSocket) -> None:
+        token_at_connect = config.panel.token
         await ws.accept()
         queue = manager.subscribe()
         try:
+            if config.panel.token != token_at_connect:
+                await ws.close(code=1008)
+                return
             await ws.send_json({"type": "init", "lines": manager.log_history()[-WS_INIT_LOG_LIMIT:], "state": manager.snapshot()})
             while True:
                 event = await queue.get()
+                if event.get("type") == "auth.changed" or config.panel.token != token_at_connect:
+                    await ws.close(code=1008)
+                    break
                 await ws.send_json(event)
         except (WebSocketDisconnect, RuntimeError):
             pass

@@ -388,6 +388,7 @@ const Analytics = (() => {
         API.get(`/api/analytics/models?range=${range}`),
         API.get(`/api/analytics/records?range=${range}&limit=100`),
       ]);
+      [sumRes, tsRes, modelsRes, recordsRes].forEach(API.expectObject);
       if (sumRes.ok) renderSummary(sumRes.summary);
       if (tsRes.ok) renderTimeseries(tsRes);
       if (modelsRes.ok) renderModels(modelsRes.models || []);

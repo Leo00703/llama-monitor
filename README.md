@@ -59,8 +59,8 @@ remembered.*
   builds update from the official releases (variant picker, CUDA runtime DLLs
   included)
 - **Runs your way** — a single-file Windows tray `.exe` / macOS menu bar
-  app, or plain `uvicorn` on Windows / Linux / macOS; installable PWA for
-  phone and tablet
+  app, or the config-aware `python -m backend` launcher on Windows / Linux /
+  macOS; installable PWA for phone and tablet
 
 ## Quick start
 
@@ -90,11 +90,13 @@ cd llama-monitor
 python -m venv .venv
 # Windows: .venv\Scripts\activate   |   Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
-python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+python -m backend
 ```
 
-Then open `http://127.0.0.1:8000` and, under **Settings**, point
-`llama_server_exe` at your `llama-server` binary.
+Then open `http://127.0.0.1:8000` (or `https://…` when TLS is configured)
+and, under **Settings**, point `llama_server_exe` at your `llama-server`
+binary. The launcher reads `panel.host`, `panel.port`, and the TLS pair from
+the saved configuration.
 
 ## Contents
 
@@ -231,8 +233,9 @@ Then open `http://127.0.0.1:8000` and, under **Settings**, point
   Settings: with a token, every API, proxy and WebSocket request must carry
   it (the browser asks for it once), so the control panel — which can launch
   programs — is not an open door on your network. Binding a non-loopback
-  address without a token is allowed but loudly warned (panel log + Settings
-  toast). Host and Origin headers are checked on every API, proxy and
+  address requires both TLS certificate and key; without a token the panel still
+  loudly warns (panel log + Settings toast). Host and Origin headers are checked
+  on every API, proxy and
   WebSocket request, so DNS rebinding, CSRF and cross-site log streaming are
   blocked even without a token (non-browser clients — curl, OpenAI SDKs — are
   unaffected). The preset's `--api-key` follows the same rule: the proxy
@@ -306,9 +309,9 @@ in-app **Settings** page (which shows the data directory in use):
 | `llama_server_exe` | Path to the `llama-server` executable (or a bare name found in `PATH`) |
 | `models_root` | Root folder scanned for `.gguf` models; preset model paths are relative to it |
 | `default_server_port` | Port assumed for external/ready checks when nothing else is known (default `9931` — llama.cpp's default server port since b11521; an adopted external server without `--port` gets its real port resolved from the socket table) |
-| `panel.host` / `panel.port` | Bind address/port of the panel itself (default `127.0.0.1:8000` — local only; set `0.0.0.0` to reach it over the LAN / Tailscale) |
+| `panel.host` / `panel.port` | Bind address/port of the panel itself (default `127.0.0.1:8000` — local only; set `0.0.0.0` to reach it over the LAN / Tailscale; non-loopback binding requires the TLS pair below) |
 | `panel.token` | Optional panel access token: when set, every API, proxy and WebSocket request must carry it (the browser asks once). Keep one set before binding a non-loopback address |
-| `panel.tls_cert` / `panel.tls_key` | Optional PEM cert + key paths — serve the panel over HTTPS (needed for PWA installs over LAN/tailscale; empty = plain http) |
+| `panel.tls_cert` / `panel.tls_key` | Optional PEM cert + key paths — serve the panel over HTTPS (needed for PWA installs over LAN/tailscale and required for non-loopback binding; empty = plain http for loopback) |
 | `active_preset_id` | Preset currently selected for launches |
 | `energy_price_eur_kwh` | € per kWh, used for the cost estimates on the Analytics page |
 | `energy_overhead_w` | Constant idle-system wattage added to the GPU power estimate |
@@ -323,14 +326,16 @@ in-app **Settings** page (which shows the data directory in use):
 ## Run
 
 ```bash
-python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-# (or --host 0.0.0.0 to listen on all interfaces — set a panel token first)
+python -m backend
+# Set panel.host / panel.port in Settings (or config.json) before launching.
+# Non-loopback binding requires panel.tls_cert + panel.tls_key and uses HTTPS.
 ```
 
-Then open `http://127.0.0.1:8000` (`http://<server-ip>:8000` when you bound a
-public interface) in a browser. Point your OpenAI-compatible
-clients at `http://<server-ip>:8000/proxy/v1/...` to have generation parameters
-applied to every request through the panel.
+Then open `http://127.0.0.1:8000` (or the corresponding `https://` URL when
+TLS is configured; use `https://<server-ip>:8000` for a public interface) in a
+browser. Point your OpenAI-compatible clients at
+`http(s)://<server-ip>:8000/proxy/v1/...` to have generation parameters applied
+to every request through the panel.
 Both streaming and non-streaming requests mirror the server's real status
 code and response headers (a rejected request is a real 4xx/5xx for the
 client, not a 200), and failed generations are counted in Analytics.
@@ -391,9 +396,8 @@ the same process (uvicorn in a daemon thread) on the configured
   used by CI — it boots only the panel, so it also works in a venv with just
   `requirements.txt` installed; pystray/Pillow are tray-only.
 
-On Linux the panel is run from source with `python -m uvicorn
-backend.main:app` (see **Run** above) — there is no tray launcher for that
-platform yet.
+On Linux the panel is run from source with `python -m backend` (see **Run**
+above) — there is no tray launcher for that platform yet.
 
 A single-instance lock (win32 mutex / flock on POSIX) prevents duplicate
 panels: re-launching while one is already running opens the running instance's

@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator, Callable, Optional
 
 import httpx
 
-from .config import server_client_host
+from .config import server_client_host, validate_local_host
 
 log = logging.getLogger("llama-monitor.proxy")
 
@@ -74,6 +74,31 @@ PROXY_SKIP_RESPONSE_HEADERS = {
 REQUEST_TIMEOUT = httpx.Timeout(600.0, connect=10.0)
 STREAM_TIMEOUT = httpx.Timeout(None, connect=10.0)
 PROPS_TIMEOUT = httpx.Timeout(5.0, connect=2.0)
+MAX_PROXY_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+class ProxyResponseTooLarge(Exception):
+    """The upstream response exceeded the panel's bounded buffer."""
+
+
+async def read_bounded_bytes(chunks: AsyncIterator[bytes]) -> bytes:
+    total = 0
+    parts: list[bytes] = []
+    try:
+        async for chunk in chunks:
+            total += len(chunk)
+            if total > MAX_PROXY_RESPONSE_BYTES:
+                raise ProxyResponseTooLarge("upstream response is too large")
+            parts.append(chunk)
+    finally:
+        aclose = getattr(chunks, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except (OSError, RuntimeError):
+                # Cleanup must not hide the actual overflow/read failure.
+                pass
+    return b"".join(parts)
 
 
 class ProxyOffline(Exception):
@@ -103,7 +128,13 @@ class ServerProxy:
         # (#112) dial the host the server actually bound — a server started
         # with --host <LAN address> never opens loopback
         launch = self._get_launch() or {}
-        return f"http://{server_client_host(launch.get('host'))}:{port}"
+        host = launch.get("host") or "127.0.0.1"
+        try:
+            validate_local_host(host)
+        except ValueError:
+            log.warning("refusing non-local upstream host %r", host)
+            return None
+        return f"http://{server_client_host(host)}:{port}"
 
     def auth_header(self) -> dict[str, str]:
         """Authorization header for the panel's own polls of the live
@@ -232,17 +263,22 @@ class ServerProxy:
         content = json.dumps(body).encode() if body is not None else None
         try:
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-                resp = await client.request(
+                req = client.build_request(
                     method, url, content=content,
                     headers=self._forward_headers(headers or {}, inject_key),
                 )
+                resp = await client.send(req, stream=True)
+                try:
+                    content = await read_bounded_bytes(resp.aiter_bytes())
+                finally:
+                    await resp.aclose()
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             raise ProxyOffline(str(exc)) from exc
         out_headers = {
             k: v for k, v in resp.headers.items()
             if k.lower() not in PROXY_SKIP_RESPONSE_HEADERS
         }
-        return resp.status_code, out_headers, resp.content
+        return resp.status_code, out_headers, content
 
     async def stream(
         self,

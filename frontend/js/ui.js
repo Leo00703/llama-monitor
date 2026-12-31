@@ -75,7 +75,7 @@ const UI = {
   /** "8,16" -> [8,16] (tolerant) */
   parseIntList(raw) {
     if (!raw || !raw.trim()) return [];
-    return raw.split(",").map((x) => x.trim()).filter(Boolean).map(Number).filter((n) => !Number.isNaN(n));
+    return raw.split(",").map((x) => x.trim()).filter(Boolean).map(Number).filter((n) => Number.isFinite(n));
   },
 
   intOrEmpty(v) {

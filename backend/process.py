@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import copy
 import logging
 import os
 import re
@@ -19,7 +20,7 @@ from typing import Any, Callable, Optional
 
 import psutil
 
-from .config import loopback_bind, no_window_kwargs, spawn_argv
+from .config import loopback_bind, no_window_kwargs, spawn_argv, validate_local_host
 from .metrics import run_nvidia_smi
 
 log = logging.getLogger("llama-monitor.process")
@@ -60,6 +61,42 @@ def _redact_secrets(tokens: list[str]) -> list[str]:
         else:
             out.append(tok)
     return out
+
+
+_NETWORK_VALUE_FLAGS = ("--port", "-p", "--host", "--hostname", "--api-key")
+
+
+def _is_network_flag_token(token: str) -> bool:
+    return any(token == name or token.startswith(name + "=")
+               for name in _NETWORK_VALUE_FLAGS)
+
+
+def _last_flag_value(args: list[str], *names: str) -> Optional[str]:
+    """Return the last value of any of `names` in an argv list.
+
+    llama.cpp's argument parser is last-occurrence-wins. Keeping that rule
+    here matters for security-sensitive values: an earlier --host, --port or
+    --api-key must not win merely because it appeared first in `extra_flags`.
+    A separate value that is itself another network flag is treated as a
+    missing value; other dash-prefixed values (notably API keys) remain valid.
+    """
+    value: Optional[str] = None
+    found = False
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name:
+                if i + 1 >= len(args) or _is_network_flag_token(args[i + 1]):
+                    raise ValueError(f"{name} requires a value")
+                value = args[i + 1]
+                found = True
+                break
+            prefix = name + "="
+            if arg.startswith(prefix):
+                value = arg[len(prefix):]
+                found = True
+                break
+    return value if found else None
+
 
 LOG_BUFFER_SIZE = 4000
 # (#77) The WS "init" payload carries the recent log to every (re)connecting
@@ -146,6 +183,7 @@ class LlamaServerManager:
         self._listeners: set[asyncio.Queue] = set()
         self._lock = asyncio.Lock()
         self._launch_args: list[str] = []
+        self._launch_snapshot: Optional[dict[str, Any]] = None
         self._stop_requested = False
         self._port: Optional[int] = None
         self._preset_id: Optional[str] = None
@@ -183,11 +221,14 @@ class LlamaServerManager:
     # control
     # ------------------------------------------------------------------
 
-    async def start(self, args: list[str]) -> dict:
+    async def start(
+        self, args: list[str], launch: Optional[dict[str, Any]] = None
+    ) -> dict:
         async with self._lock:
             if self._state in (ServerState.STARTING, ServerState.RUNNING,
                                ServerState.RESTARTING, ServerState.EXTERNAL):
                 return {"ok": False, "error": f"server is {self._state.value}"}
+            self._launch_snapshot = None
 
             cfg = self._get_config()
             exe = cfg.resolved_exe()
@@ -200,8 +241,18 @@ class LlamaServerManager:
                 self._set_error_state(msg)
                 return {"ok": False, "error": msg}
 
-            port = self._port_from_args(args) or self._get_config().default_server_port
-            host = self._host_from_args(args) or "127.0.0.1"
+            try:
+                if any(not isinstance(arg, str) for arg in args):
+                    raise ValueError("launch arguments must be strings")
+                if any("\0" in arg for arg in args):
+                    raise ValueError("launch arguments cannot contain NUL")
+                port = self._port_from_args(args) or self._get_config().default_server_port
+                host = self._host_from_args(args) or "127.0.0.1"
+                api_key = self._api_key_from_args(args)
+                validate_local_host(host)
+            except ValueError as exc:
+                self._set_error_state(str(exc))
+                return {"ok": False, "error": str(exc)}
             # off the event loop: net_connections is a full-system scan
             # (#106 O5). _llama_server_port is a single-pid name/cmdline query
             # (the #187 socket-table resolution lives in _find_external_server,
@@ -215,6 +266,9 @@ class LlamaServerManager:
                     self._state = ServerState.EXTERNAL
                     self._port = port
                     self._external_pid = pid
+                    self._preset_id = None
+                    self._launch_args = []
+                    self._launch_snapshot = None
                     self._error = f"port {port} is occupied by pid {pid} (not started by this panel)"
                     self._publish_log(
                         f"[panel] external server on port {port} (pid {pid}) — marked "
@@ -228,6 +282,7 @@ class LlamaServerManager:
 
             self._stop_requested = False
             self._error = ""
+            self._launch_snapshot = None
             self._state = ServerState.STARTING
             self._publish_state()
             cmd = " ".join([exe, *_redact_secrets(args)])  # (#114) no keys in logs
@@ -243,7 +298,7 @@ class LlamaServerManager:
                     # #98), but keep the buffer bounded anyway
                     **self._spawn_kwargs(),
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 msg = f"failed to start process: {exc}"
                 if getattr(exc, "winerror", None) == 5:
                     msg += (" — Windows refused to run this file: check that "
@@ -264,9 +319,15 @@ class LlamaServerManager:
                 self._set_error_state(msg)
                 return {"ok": False, "error": msg}
 
-            self._launch_args = args
+            self._launch_args = list(args)
             self._port = port
             self._external_pid = None
+            snapshot = copy.deepcopy(launch) if launch is not None else {}
+            # The argv is authoritative for connection details. Semantic
+            # preset fields can be edited or have flags dropped by --help;
+            # generation defaults remain frozen for this process instead.
+            snapshot.update({"host": host, "port": port, "api_key": api_key})
+            self._launch_snapshot = snapshot
             pid = self._proc.pid
             _spawn(self._read_output(self._proc))
             _spawn(self._run_monitor(self._proc, port, host))
@@ -303,6 +364,7 @@ class LlamaServerManager:
                 self._port = None
                 self._external_pid = None
                 self._preset_id = None
+                self._launch_snapshot = None
                 if survivors:
                     # (#108) Report honestly instead of a guaranteed STOPPED:
                     # a survivor still holds the port/VRAM. The next start()
@@ -357,6 +419,7 @@ class LlamaServerManager:
                 self._port = None
                 self._external_pid = None
                 self._preset_id = None
+                self._launch_snapshot = None
                 if not gone:
                     # (#108) A survivor still owns the port — say so instead
                     # of claiming a stop that did not happen.
@@ -376,22 +439,41 @@ class LlamaServerManager:
             self._port = None
             self._external_pid = None
             self._preset_id = None
+            self._launch_snapshot = None
             self._state = ServerState.STOPPED
             self._error = ""
             self._publish_state()
             return {"ok": True, "state": self._state.value}
 
-    async def restart(self, args: Optional[list[str]] = None) -> dict:
-        """Stop (if running) and start again. Falls back to last launch args."""
+    async def restart(
+        self, args: Optional[list[str]] = None,
+        launch: Optional[dict[str, Any]] = None,
+    ) -> dict:
+        """Stop (if running) and start again. Falls back to last launch args.
+
+        With no explicit launch, preserve the semantic snapshot and its preset
+        association across stop(). An explicit launch (including raw argv) is
+        a new generation and the API layer assigns its preset ID.
+        """
         use_args = args if args is not None else self._launch_args
         if not use_args:
             return {"ok": False, "error": "no launch arguments to restart with"}
+        preserve_preset = launch is None
+        previous_preset_id = self._preset_id
+        # stop() clears the live snapshot; preserve the semantic launch for
+        # generation defaults unless the caller supplied a new one.
+        if preserve_preset:
+            launch = self.launch_snapshot
         res = await self.stop()
         if not res.get("ok"):
             # (#108) The old server is still holding the port — starting a
             # second one over it would only mask the real failure.
             return res
-        return await self.start(use_args)
+        result = await self.start(use_args, launch=launch)
+        if (preserve_preset and result.get("ok")
+                and result.get("state") in ("starting", "running")):
+            self._preset_id = previous_preset_id
+        return result
 
     # ------------------------------------------------------------------
     # introspection
@@ -422,6 +504,14 @@ class LlamaServerManager:
     def set_preset_id(self, preset_id: Optional[str]) -> None:
         """Remember which preset was used to launch the current server."""
         self._preset_id = preset_id
+
+    @property
+    def launch_snapshot(self) -> Optional[dict[str, Any]]:
+        return copy.deepcopy(self._launch_snapshot) if self._launch_snapshot is not None else None
+
+    @property
+    def owns_child(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
 
     @property
     def preset_id(self) -> Optional[str]:
@@ -643,6 +733,7 @@ class LlamaServerManager:
         self._port = None
         self._external_pid = None
         self._preset_id = None
+        self._launch_snapshot = None
         if self._stop_requested or code in (0, None):
             if self._state not in (ServerState.STOPPED,):
                 self._state = ServerState.STOPPED
@@ -753,32 +844,32 @@ class LlamaServerManager:
 
     @staticmethod
     def _port_from_args(args: list[str]) -> Optional[int]:
-        for i, arg in enumerate(args):
-            if arg in ("--port",) and i + 1 < len(args):
-                with contextlib.suppress(ValueError):
-                    return int(args[i + 1])
-        return None
+        value = _last_flag_value(args, "--port", "-p")
+        if value is None:
+            return None
+        try:
+            port = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid server port: {value!r}") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError(f"server port out of range: {port}")
+        return port
 
     @staticmethod
     def _host_from_args(args: list[str]) -> Optional[str]:
-        for i, arg in enumerate(args):
-            if arg == "--host" and i + 1 < len(args):
-                return args[i + 1]
-        return None
+        return _last_flag_value(args, "--host", "--hostname")
+
+    @staticmethod
+    def _api_key_from_args(args: list[str]) -> str:
+        # argv, not the editable preset, is authoritative for the running
+        # process. In particular, extra_flags may override the semantic key.
+        return _last_flag_value(args, "--api-key") or ""
 
     @staticmethod
     def _bound_host(args: list[str]) -> Optional[str]:
-        """The host a launch binds to (#185): --host/--hostname, space or
-        '=' form. None when the args don't say (custom launches may omit
-        it — the server then binds its own default)."""
-        for i, arg in enumerate(args):
-            if arg in ("--host", "--hostname") and i + 1 < len(args):
-                return args[i + 1]
-            if arg.startswith("--host="):
-                return arg.split("=", 1)[1]
-            if arg.startswith("--hostname="):
-                return arg.split("=", 1)[1]
-        return None
+        """The host a launch binds to (#185), using the same last-flag rule
+        as the actual connection snapshot."""
+        return LlamaServerManager._host_from_args(args)
 
     @staticmethod
     def _probe_hosts(host: str) -> list[str]:
@@ -819,11 +910,17 @@ class LlamaServerManager:
             cmdline = p.cmdline()
         except (psutil.Error, OSError):
             return None
-        for i, arg in enumerate(cmdline):
-            if arg == "--port" and i + 1 < len(cmdline):
-                with contextlib.suppress(ValueError):
-                    return int(cmdline[i + 1])
-        return 9931  # llama.cpp default port since b11521 (#187)
+        try:
+            value = _last_flag_value(cmdline, "--port", "-p")
+            if value is None:
+                return 9931  # llama.cpp default port since b11521 (#187)
+            port = int(value)
+            return port if 0 <= port <= 65535 else 9931
+        except (TypeError, ValueError):
+            # This method is also the process-name check. Keep recognizing a
+            # llama-server with a malformed command line; the socket-table
+            # resolution in _find_external_server can still find its port.
+            return 9931
 
     @staticmethod
     def _cmdline_port(pid: int) -> Optional[int]:
@@ -832,13 +929,13 @@ class LlamaServerManager:
         already name-checked the pid (llama-server)."""
         try:
             cmdline = psutil.Process(pid).cmdline()
-        except (psutil.Error, OSError):
+            value = _last_flag_value(cmdline, "--port", "-p")
+            if value is None:
+                return None
+            port = int(value)
+            return port if 0 <= port <= 65535 else None
+        except (psutil.Error, OSError, TypeError, ValueError):
             return None
-        for i, arg in enumerate(cmdline):
-            if arg == "--port" and i + 1 < len(cmdline):
-                with contextlib.suppress(ValueError):
-                    return int(cmdline[i + 1])
-        return None
 
     @staticmethod
     def _listening_port(pid: int) -> Optional[int]:
