@@ -39,6 +39,20 @@ font dependency.
 - Test actual device viewport classes, including portrait and landscape, not
   just a resized desktop window.
 
+## Responsive rules from the audit
+
+- Stack multi-line warning banners instead of laying long messages out as
+  flex-row items; allow long tokens to wrap with a zero minimum width.
+- Keep phone error labels bounded (at most two lines) and put the complete
+  message in the label title and panel error state. Do not let a long path or
+  executable name consume the top bar.
+- Use single-column analytics grids below `1500px`; use intentional short
+  table headers on phones. Wide data may use an intentional inner scroll
+  container, but the page itself must never scroll horizontally.
+- Capture populated, empty, error, and interactive states at `1920x1080`,
+  `1440x900`, `1280x800`, and `390x844`, then check portrait and landscape
+  phone sizes as well. Inspect the actual rendered bounds, not just screenshots.
+
 ## Components and states
 
 - Use the existing card, button, chip, banner, modal, form, table, and chart

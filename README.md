@@ -133,8 +133,10 @@ still needs to trust the certificate separately.
   with `--no-ui`.
 - **Presets** — full CRUD on launch configurations, stored as *semantic*
   settings (never raw CLI strings). The dashboard's preset dropdown switches
-  the **active** preset live and persists it — the tray's Start server and the
-  proxy's preset fallback launch exactly this one. A translation layer converts
+  the **active** preset live and persists it — the tray's Start server uses it
+  for new launches. A running server keeps its own launch snapshot; an adopted
+  external server uses validated actual argv and never inherits this preset's
+  credentials. A translation layer converts
   them to real
   `llama-server` flags at launch time, and validates them against the actually
   installed version via `llama-server --help` — unknown flags are reported as
@@ -246,8 +248,9 @@ still needs to trust the certificate separately.
   on every API, proxy and
   WebSocket request, so DNS rebinding, CSRF and cross-site log streaming are
   blocked even without a token (non-browser clients — curl, OpenAI SDKs — are
-  unaffected). The preset's `--api-key` follows the same rule: the proxy
-  injects it only for local callers or token-authenticated remote ones — an
+  unaffected). The running server's `--api-key`, read from its actual launch
+  argv, follows the same rule: the proxy injects it only for local callers or
+  token-authenticated remote ones — an
   open (no-token) LAN caller never sees your key and must send its own
   `Authorization` header. The panel's own health polls (`/metrics`, `/slots`,
   `/props`) carry the same key, so the dashboard stays live against a
@@ -267,11 +270,13 @@ still needs to trust the certificate separately.
   it pulls the latest commits from the repo and restarts the app. The repo
   ships the code *and* the bundled tray exe (CI commits the latest
   `llama-monitor.exe` back to the repo root, so a plain `git pull` updates
-  both). Fast-forward only — unpushed local commits block the update with a
-  clear message (in the frozen deployment, leftover local changes from an
-  interrupted update are recovered automatically). A running model server is kept across the
-  update (the restarted panel re-detects it), so inference is not
-  interrupted. The first launch after an update can take a while — the
+  both). Fast-forward only — unpushed local commits, tracked changes, and (for
+  deferred frozen-Windows updates) untracked or ignored files block the update
+  with a clear message. The panel never hard-resets local work to recover an
+  interrupted update; inspect `git status` and recover it manually first. A
+  running model server is kept across the update (the restarted panel
+  re-detects it), so inference is not interrupted. The first launch after an
+  update can take a while — the
   relaunched tray exe re-extracts its bundle on start, and the panel
   reports the wait live (up to ~5 min).
 - **llama.cpp build updater** — a separate Settings card keeps the
@@ -352,9 +357,13 @@ client, not a 200), and failed generations are counted in Analytics.
 > Note: the panel only manages `llama-server` processes it started itself.
 > If a `llama-server` is already running on the port you try to use, the
 > panel marks it as **external** and you can stop it from the panel (at
-> startup it finds running `llama-server`s on any port). Processes that are
-> not `llama-server` are never touched: if the port is held by something
-> else, the panel says so and refuses to stop it.
+> startup it finds running `llama-server`s on any port). External proxy and
+> monitoring details come from validated process argv; if they cannot be read
+> or validated, the panel refuses upstream connections instead of guessing or
+> borrowing preset credentials. Process identity is checked by creation time
+> before stopping. Processes that are not `llama-server` are never touched:
+> if the port is held by something else, the panel says so and refuses to stop
+> it.
 
 ### Diagnostics
 
@@ -431,6 +440,7 @@ requirements-tray.txt` instead of blaming the antivirus).
 ```
 backend/
   main.py        FastAPI app: REST API, WebSockets, static frontend
+  __main__.py    config-aware source launcher (saved host/port/TLS)
   config.py      config loading/saving + user-data-dir resolution & legacy migration
   schema.py      Pydantic models for launch settings, specs, and API payloads
   process.py     llama-server child-process manager (state machine, log capture)
@@ -474,8 +484,9 @@ requirements.lock.txt   hash-pinned lock (uv, windows/cp312) — the CI build en
 assets/tray/     tray mark (PNG) + exe icon (ICO)
 docs/            README screenshots
 LICENSE          MIT
-README.md / SECURITY.md / CONTRIBUTING.md / CODE_OF_CONDUCT.md / CHANGELOG.md
-                 product, trust model, contribution guide, conduct, versioned log
+README.md / DESIGN_GUIDELINES.md / SECURITY.md / CONTRIBUTING.md /
+                 CODE_OF_CONDUCT.md / CHANGELOG.md
+                 product, design, trust model, contribution guide, conduct, versioned log
 .github/ISSUE_TEMPLATE/  bug.yml, feature.yml, config.yml (blank issues off,
                        support/security links)
 .github/dependabot.yml   version updates for requirements*.txt + workflow actions
