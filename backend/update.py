@@ -576,27 +576,31 @@ def _consume_update_result() -> Optional[dict[str, Any]]:
         path.unlink()
     except OSError:
         pass
-    ok: Optional[bool] = None
-    sha = ""
+    result_records: list[str] = []
+    sha_values: list[str] = []
     git_lines: list[str] = []
     for line in text.splitlines():
         s = line.strip()
-        if s.startswith("RESULT:ok"):
-            ok = True
-        elif s.startswith("RESULT:fail"):
-            ok = False
+        if s in ("RESULT:ok", "RESULT:fail"):
+            result_records.append(s)
+        elif s.startswith("RESULT:"):
+            return {"ok": False, "error": "the update result contains an invalid terminal record"}
         elif s.startswith("SHA:"):
-            sha = s[4:].strip()
+            sha_values.append(s[4:].strip())
         elif s and s != "pending":
             git_lines.append(s)
-    if ok is None:
+    if not result_records:
         return {
             "ok": False,
             "error": "the update was interrupted before it finished — check "
                      "`git status` in the repo folder and run `git pull` manually",
         }
-    if ok:
-        return {"ok": True, "sha": sha}
+    if len(result_records) != 1 or len(sha_values) > 1:
+        return {"ok": False, "error": "the update result contains conflicting terminal records"}
+    if result_records[0] == "RESULT:ok":
+        if len(sha_values) != 1 or not _SHA_RE.fullmatch(sha_values[0]):
+            return {"ok": False, "error": "the update result did not include a valid commit revision"}
+        return {"ok": True, "sha": sha_values[0].lower()}
     err = next(
         (
             l

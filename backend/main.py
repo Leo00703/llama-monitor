@@ -745,8 +745,11 @@ def create_app() -> FastAPI:
         snapshot = manager.launch_snapshot
         if snapshot is not None:
             return snapshot
-        # Adopted external servers have unknown args; retain the documented
-        # active-preset fallback for their best-effort reach information.
+        if manager.snapshot()["state"] == "external":
+            # Unknown external argv must never fall back to the active
+            # preset's credentials or connection details.
+            return {"host": None, "connection_error": True,
+                    "api_key": "", "generation": {}}
         return _launch_for(manager.preset_id or config.active_preset_id)
 
     proxy = ServerProxy(
@@ -916,6 +919,8 @@ def create_app() -> FastAPI:
     # ------------------------------------------------------------------
 
     be_downloading = False  # single-flight download guard
+    be_download_sequence = 0
+    be_active_download_operation = ""
 
     def be_storage() -> Path:
         return backend_update.resolve_storage(config)
@@ -990,38 +995,59 @@ def create_app() -> FastAPI:
             _start_be_download(target, lb.variant)
         return res
 
-    def _start_be_download(tag: str, variant: str) -> None:
-        """Start a download task and guarantee it never dies silently: an
-        unhandled task exception leaves the client's progress modal spinning
-        with no terminal message (#86)."""
-        task = _spawn(be_download(tag, variant))
+    def _start_be_download(tag: str, variant: str,
+                           operation_id: str = "") -> Optional[str]:
+        """Reserve and start one download, returning its correlation ID.
+
+        The reservation happens synchronously, before the first await, so two
+        POSTs cannot both spawn a task while the first one is being scheduled.
+        """
+        nonlocal be_downloading, be_download_sequence, be_active_download_operation
+        if be_downloading:
+            return None
+        if not operation_id:
+            be_download_sequence += 1
+            operation_id = f"backend-{be_download_sequence}"
+        be_downloading = True
+        be_active_download_operation = operation_id
+        try:
+            task = _spawn(be_download(tag, variant, operation_id))
+        except BaseException:
+            be_downloading = False
+            be_active_download_operation = ""
+            raise
 
         def _done(t: asyncio.Task) -> None:
+            nonlocal be_downloading, be_active_download_operation
+            # Also clean up if the task is cancelled before its coroutine
+            # gets a chance to enter be_download's try/finally block.
+            if be_active_download_operation == operation_id:
+                be_downloading = False
+                be_active_download_operation = ""
             if t.cancelled():
                 manager.broadcast({"type": "llama.update.failed",
-                                   "data": {"tag": tag,
+                                   "data": {"tag": tag, "operation_id": operation_id,
                                             "error": "download cancelled"}})
                 return
             exc = t.exception()
             if exc is not None:
                 log.exception("backend download task crashed", exc_info=exc)
                 manager.broadcast({"type": "llama.update.failed",
-                                   "data": {"tag": tag,
+                                   "data": {"tag": tag, "operation_id": operation_id,
                                             "error": f"{type(exc).__name__}: {exc}"}})
 
         task.add_done_callback(_done)
+        return operation_id
 
-    async def be_download(tag: str, variant: str) -> dict:
+    async def be_download(tag: str, variant: str, operation_id: str) -> dict:
         """Download + extract + verify a build into the storage folder.
 
         The client started this task from a POST that already returned —
         every failure path must broadcast `llama.update.failed`, or the
         client's progress modal spins forever (it only hears the one-shot
         `downloaded`/`failed` WS messages, #59)."""
-        nonlocal be_downloading
-        if be_downloading:
-            return {"ok": False, "error": "a download is already in progress"}
-        be_downloading = True
+        nonlocal be_downloading, be_active_download_operation
+        # _start_be_download reserved this operation before scheduling it.
         t0 = time.time()
         zip_path: Path | None = None
         # set once the build folder is (re)created by this run; removed again
@@ -1033,7 +1059,8 @@ def create_app() -> FastAPI:
 
         def fail(msg: str) -> dict:
             manager.broadcast({"type": "llama.update.failed",
-                               "data": {"tag": tag, "error": msg}})
+                               "data": {"tag": tag, "operation_id": operation_id,
+                                        "error": msg}})
             return {"ok": False, "error": msg}
 
         try:
@@ -1098,7 +1125,8 @@ def create_app() -> FastAPI:
 
             def progress(done: int, total: int) -> None:
                 manager.broadcast({"type": "llama.update.progress", "data": {
-                    "tag": tag, "done": done, "total": total,
+                    "tag": tag, "operation_id": operation_id,
+                    "done": done, "total": total,
                     "percent": round(done * 100 / total) if total else 0,
                 }})
 
@@ -1153,6 +1181,7 @@ def create_app() -> FastAPI:
                         manager.broadcast({"type": "llama.update.progress",
                                            "data": {
                                                "tag": tag,
+                                               "operation_id": operation_id,
                                                "stage": "cuda-runtime",
                                                "done": done,
                                                "total": total,
@@ -1188,7 +1217,8 @@ def create_app() -> FastAPI:
                 tag=tag, variant=variant, state="downloaded")
             save_config(config)
             manager.broadcast({"type": "llama.update.downloaded",
-                               "data": {"tag": tag, "dir": str(build_dir)}})
+                               "data": {"tag": tag, "operation_id": operation_id,
+                                        "dir": str(build_dir)}})
             return {"ok": True, "dir": str(build_dir),
                     "seconds": round(time.time() - t0, 1)}
         except Exception as exc:
@@ -1201,7 +1231,9 @@ def create_app() -> FastAPI:
                 await _rmtree_async(build_dir)
             return fail(str(exc))
         finally:
-            be_downloading = False
+            if be_active_download_operation == operation_id:
+                be_downloading = False
+                be_active_download_operation = ""
 
     async def be_apply(body: dict) -> dict:
         """Flip the configured executable to a downloaded build: stop the
@@ -1359,6 +1391,7 @@ def create_app() -> FastAPI:
             "local": backend_update.local_builds(storage),
             "settings": config.llama_backend.model_dump(),
             "downloading": be_downloading,
+            "download_operation": be_active_download_operation,
             # what the target build ships for THIS machine (cache only, no
             # network) — feeds the Settings variant picker (#85)
             "variants": backend_update.cached_variants(
@@ -1382,6 +1415,16 @@ def create_app() -> FastAPI:
         raw_variant = body.get("variant")
         variant = (raw_variant.strip() if isinstance(raw_variant, str)
                    else config.llama_backend.variant)
+        raw_operation = body.get("operation_id")
+        if raw_operation is None:
+            operation_id = ""
+        elif (not isinstance(raw_operation, str) or not raw_operation
+              or len(raw_operation) > 128
+              or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+                     for c in raw_operation)):
+            return {"ok": False, "error": "invalid download operation id"}
+        else:
+            operation_id = raw_operation
         if not tag:
             # no explicit tag: use the channel's latest (fresh check)
             res = await be_run_check(manual=True)
@@ -1399,8 +1442,11 @@ def create_app() -> FastAPI:
             return {"ok": False, "error": f"invalid variant: {variant!r}"}
         if be_downloading:
             return {"ok": False, "error": "a download is already in progress"}
-        _start_be_download(tag, variant)
-        return {"ok": True, "started": True, "tag": tag, "variant": variant}
+        started_operation = _start_be_download(tag, variant, operation_id)
+        if started_operation is None:
+            return {"ok": False, "error": "a download is already in progress"}
+        return {"ok": True, "started": True, "tag": tag, "variant": variant,
+                "operation_id": started_operation}
 
     @app.post("/api/backend/apply")
     async def backend_apply(body: dict[str, Any] | None = None) -> dict:
@@ -1579,11 +1625,7 @@ def create_app() -> FastAPI:
         return {"ok": True}
 
     def _router_info(snap: dict) -> dict:
-        """#196 phase 2: the router-mode keys of /api/state. The panel-owned
-        child's launch args are the source of truth; an adopted external
-        server's args are unknown, so fall back to the active preset's
-        launch — the same resolution proxy.get_launch uses for its API key
-        (#99). Named-key addition: the tray reads only what it needs."""
+        """Return router state from the live launch, never a mutable preset."""
         if snap["state"] not in ("running", "external"):
             return {"router": False, "router_autoload": True}
         if manager.owns_child:
@@ -1595,9 +1637,11 @@ def create_app() -> FastAPI:
             )
             return {"router": router,
                     "router_autoload": "--no-models-autoload" not in args}
-        # An adopted external server has unknown args. Only then use the
-        # active preset fallback; never reuse a stopped owned server's args.
-        launch = _launch_for(manager.preset_id or config.active_preset_id) or {}
+        # External argv is captured at adoption when available. If it is not,
+        # report an unknown/non-router server rather than trusting a preset.
+        launch = manager.launch_snapshot or {}
+        if launch.get("connection_error"):
+            return {"router": False, "router_autoload": True}
         return {"router": bool(str(launch.get("models_dir") or "").strip()
                                or str(launch.get("models_preset") or "").strip()),
                 "router_autoload": bool(launch.get("models_autoload", True))}
@@ -1634,7 +1678,8 @@ def create_app() -> FastAPI:
             response_extra = {}
         result = await manager.start(args, launch=launch_snapshot)
         if result.get("ok"):
-            if result.get("state") in ("starting", "running"):
+            if (result.get("state") in ("starting", "running")
+                    and manager.owns_child):
                 manager.set_preset_id(body.preset_id or None)
             else:
                 # An adopted external server's argv is unknown; never attach
@@ -1679,7 +1724,7 @@ def create_app() -> FastAPI:
         if result.get("ok"):
             if result.get("state") not in ("starting", "running"):
                 manager.set_preset_id(None)
-            elif body and body.preset_id:
+            elif body and body.preset_id and manager.owns_child:
                 manager.set_preset_id(body.preset_id)
             elif body and body.args:
                 manager.set_preset_id(None)

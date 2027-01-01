@@ -568,15 +568,20 @@ class LlamaServerManager:
     @property
     def launch_snapshot(self) -> Optional[dict[str, Any]]:
         if self._state == ServerState.EXTERNAL:
-            # The active preset is mutable and is not proof of an adopted
-            # server's identity. Never let that fallback supply its API key or
-            # generation defaults to an external upstream.
+            # Only the argv snapshot captured at adoption is authoritative.
+            # In particular, do not turn an unreadable host into loopback or
+            # drop the explicit refusal flag before the proxy sees it.
             snapshot = self._launch_snapshot or {}
+            connected = snapshot.get("connection_error") is False
             return {
-                "host": snapshot.get("host") or "127.0.0.1",
+                "host": snapshot.get("host") if connected else None,
                 "port": snapshot.get("port") or self.current_port(),
-                "api_key": "",
+                "api_key": snapshot.get("api_key", "") if connected else "",
                 "generation": {},
+                "connection_error": not connected,
+                "models_dir": snapshot.get("models_dir", "") if connected else "",
+                "models_preset": snapshot.get("models_preset", "") if connected else "",
+                "models_autoload": snapshot.get("models_autoload", True) if connected else True,
             }
         return copy.deepcopy(self._launch_snapshot) if self._launch_snapshot is not None else None
 
@@ -657,22 +662,50 @@ class LlamaServerManager:
         self._publish_state()
 
     def _external_launch_snapshot(self, pid: int, port: int) -> dict[str, Any]:
-        """Build a credential-free snapshot for an adopted process.
+        """Capture connection details from an adopted process's actual argv.
 
-        Only a numeric local bind is copied from the process cmdline. Unknown
-        hostnames fall back to loopback rather than triggering another DNS
-        resolution, and no preset credential or generation state is copied.
+        No semantic preset is consulted. If the process details cannot be read
+        or validated, the snapshot explicitly refuses upstream connections;
+        it must never silently turn an unknown address into loopback with a
+        preset credential.
         """
-        host = "127.0.0.1"
+        snapshot: dict[str, Any] = {
+            "host": None, "port": port, "api_key": "", "generation": {},
+            "connection_error": True,
+        }
         try:
-            candidate = self._host_from_args(psutil.Process(pid).cmdline())
+            cmdline = psutil.Process(pid).cmdline()
+            if not cmdline:
+                return snapshot
+            argv_port = self._port_from_args(cmdline)
+            if argv_port is not None and argv_port != port:
+                # A socket owner and explicit argv disagree. Do not choose a
+                # third possibility or attach credentials to either endpoint.
+                return snapshot
+            candidate = self._host_from_args(cmdline)
             if candidate:
-                numeric = local_upstream_host(candidate, allow_hostnames=False)
-                if numeric is not None:
-                    host = numeric
+                numeric = local_upstream_host(candidate)
+                if numeric is None:
+                    return snapshot
+                host = numeric
+            else:
+                host = "127.0.0.1"
+            api_key = self._api_key_from_args(cmdline)
+            if any(c in api_key for c in ("\0", "\r", "\n")):
+                return snapshot
+            models_dir = _last_flag_value(cmdline, "--models-dir") or ""
+            models_preset = _last_flag_value(cmdline, "--models-preset") or ""
+            snapshot.update({
+                "host": host,
+                "api_key": api_key,
+                "models_dir": models_dir,
+                "models_preset": models_preset,
+                "models_autoload": "--no-models-autoload" not in cmdline,
+                "connection_error": False,
+            })
         except (psutil.Error, OSError, TypeError, ValueError):
-            pass
-        return {"host": host, "port": port, "api_key": "", "generation": {}}
+            return snapshot
+        return snapshot
 
     async def _detect_external(self) -> None:
         """If a server is already running, mark it external instead of erroring.

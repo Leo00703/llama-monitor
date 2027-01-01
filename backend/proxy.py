@@ -127,9 +127,14 @@ class ServerProxy:
             launch = self._get_launch()
         if launch is None:
             launch = {}
-        if not isinstance(launch, dict):
+        if not isinstance(launch, dict) or launch.get("connection_error"):
             return None
-        host = launch.get("host") or "127.0.0.1"
+        if "host" in launch:
+            host = launch.get("host")
+            if not isinstance(host, str) or not host.strip():
+                return None
+        else:
+            host = launch.get("host") or "127.0.0.1"
         try:
             return validate_local_host(host)
         except Exception:
