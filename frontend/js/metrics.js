@@ -547,13 +547,13 @@ const Metrics = (() => {
     }
     // API-key rejection (#99): the server protects every endpoint except
     // /health, so the panel's own /metrics + /slots + /props polls all 401
-    // unless the active preset carries the same --api-key value.
+    // unless the running server's actual --api-key matches the snapshot.
     const authBanner = $("auth-banner");
     if (authBanner) {
       if (data.inference && data.inference.auth_error) {
         if (!authBanner.childElementCount) {
           UI.banner(authBanner, "err", [
-            "The server rejects the panel's API key (401) — live metrics, slots and server defaults are unavailable. If it was started with --api-key, set that exact key in the active preset's launch settings (Advanced → API key) and restart.",
+            "The server rejects the panel's API key (401) — live metrics, slots and server defaults are unavailable. For a panel-launched server, set the correct key in the preset used to launch it and restart. For an external server, restart it with the intended --api-key; the panel cannot change its argv.",
           ]);
         }
       } else if (authBanner.childElementCount) {

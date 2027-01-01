@@ -58,6 +58,7 @@ const Settings = {
   },
 
   async load() {
+    if (this._savePending) return;
     const my = ++this._configSeq;
     try {
       const cfg = API.expectObject(await API.get("/api/config"));
@@ -184,7 +185,7 @@ const Settings = {
   },
 
   async setUsageStyle(style) {
-    if (style !== "graph" && style !== "bar") return;
+    if (style !== "graph" && style !== "bar" || this._savePending) return;
     const my = ++this._configSeq;
     this.setSegActive(style); // optimistic — the metrics tick confirms it
     try {
@@ -206,6 +207,7 @@ const Settings = {
   },
 
   async save() {
+    if (this._savePending) return;
     const P = PathHints.norm;
     const val = (id) => document.getElementById(id).value;
     const energyPrice = nonNegativeNumber(val("set-energy-price"));

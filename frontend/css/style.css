@@ -1046,7 +1046,12 @@ body.nav-locked { overflow: hidden; }
     table-layout: fixed;
     font-size: 12px;
   }
-  #page-analytics .table th { padding: 6px; white-space: normal; }
+  #page-analytics .table th {
+    padding: 6px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 11px;
+  }
   #page-analytics .table td {
     padding: 6px;
     white-space: nowrap;
@@ -1532,13 +1537,29 @@ fieldset.fieldset legend {
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
 .error-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; }
-/* Keep the mobile wrapping rule after the base ellipsis rule: the top bar
-   needs the full error text to wrap instead of being clipped on phones. */
-@media (max-width: 900px) {
+/* Tablets have enough room for the full error text to wrap. Phones use a
+   bounded two-line label below so a long path cannot consume the top bar. */
+@media (max-width: 900px) and (min-width: 721px) {
   .error-label {
     max-width: 100%;
     overflow: visible;
     text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 720px) {
+  .topbar.has-error .status-group { flex: 1 1 100%; order: 4; }
+  .topbar.has-error .actions { order: 5; }
+  .error-label {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: normal;
     overflow-wrap: anywhere;
   }
@@ -1554,14 +1575,16 @@ code {
 
 .banner {
   display: flex;
-  gap: 10px;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 6px;
+  align-items: stretch;
   padding: 11px 14px;
   border-radius: var(--radius-sm);
   border: 1px solid;
   font-size: 13.5px;
   margin-bottom: 14px;
 }
+.banner > div { min-width: 0; overflow-wrap: anywhere; }
 .banner-warn { border-color: rgba(254, 154, 0, 0.45); background: rgba(254, 154, 0, 0.09); color: #ffc766; }
 .banner-err  { border-color: rgba(255, 100, 103, 0.5);  background: rgba(255, 100, 103, 0.1);  color: #ff9a9c; }
 .banner-info { border-color: rgba(173, 70, 255, 0.45); background: rgba(173, 70, 255, 0.1); color: #c98fff; }
@@ -2004,8 +2027,16 @@ expansion) and reuses .preset-card for its items. */
 #page-analytics > .card > .card-head { margin-bottom: 0; }
 #page-analytics > .card > p { margin: 0; }
 #page-analytics .grid2 > .card { min-width: 0; }
+@media (max-width: 1500px) {
+  #page-analytics .grid2 { grid-template-columns: 1fr; }
+}
 #analytics-cards { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .t-short { display: none; }
+.th-short { display: none; }
+@media (max-width: 720px) {
+  .th-full { display: none; }
+  .th-short { display: inline; }
+}
 
 @media (max-width: 900px) {
   #page-analytics > .card { gap: 12px; }

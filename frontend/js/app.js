@@ -155,6 +155,14 @@ function setHost(online) {
   hostBadge.title = online ? "host online" : "host unreachable";
 }
 
+function setErrorLabel(message) {
+  const text = message || "";
+  errorLabel.textContent = text;
+  errorLabel.title = text;
+  const topbar = document.querySelector(".topbar");
+  if (topbar) topbar.classList.toggle("has-error", Boolean(text));
+}
+
 /* Splash (#58): hidden the moment the first state round-trip lands — REST
    probe or WS init — and on the offline path too, so a dead host surfaces
    its error instead of spinning. A CSS 10s safety net covers broken JS. */
@@ -176,7 +184,7 @@ function applyState(state) {
   const label = STATE_LABELS[serverState];
   statusText.textContent = label;
   badge.className = `badge badge-${serverState}`;
-  errorLabel.textContent = state.error || "";
+  setErrorLabel(state.error || "");
   if (state.version) lastVersion = state.version;
   versionLabel.textContent = state.version ? `llama-server ${state.version}` : "";
 
@@ -219,7 +227,7 @@ async function refreshState() {
     if (e && e.unauthorized) {
       statusText.textContent = "locked";
       badge.className = "badge badge-error";
-      errorLabel.textContent = "panel token required — reload the page to enter it";
+      setErrorLabel("panel token required — reload the page to enter it");
       setHost(true);
       btnStart.disabled = btnStop.disabled = btnRestart.disabled = true;
       return { ok: false, auth: "unauthorized", error: e };
@@ -230,14 +238,14 @@ async function refreshState() {
       // one, and do not misreport the host as unreachable.
       statusText.textContent = "error";
       badge.className = "badge badge-error";
-      errorLabel.textContent = e.message;
+      setErrorLabel(e.message);
       setHost(true);
       btnStart.disabled = btnStop.disabled = btnRestart.disabled = true;
       return { ok: false, auth: "invalid", error: e };
     }
     statusText.textContent = "offline";
     badge.className = "badge badge-error";
-    errorLabel.textContent = "";
+    setErrorLabel("");
     setHost(false);
     if (hostWasOnline) { // (#77) the badge alone is easy to miss — say it once
       hostWasOnline = false;
@@ -340,6 +348,7 @@ async function doRestart() {
 API.connect("/ws/logs", (event) => {
   if (event.type === "init") {
     renderLog(event.lines || []);
+    stateGeneration += 1; // a newer WS state supersedes an in-flight REST poll
     applyState(event.state || {});
     setHost(true);
     // (re)connect after an outage: the server may have moved while we were
@@ -349,6 +358,7 @@ API.connect("/ws/logs", (event) => {
   } else if (event.type === "log") {
     appendLogLine(event.line);
   } else if (event.type === "state") {
+    stateGeneration += 1; // do not let an older REST response overwrite it
     applyState(event);
     if (!$("page-generation").classList.contains("hidden")) Generation.refresh();
   } else if (event.type === "metrics") {

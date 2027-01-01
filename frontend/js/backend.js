@@ -30,6 +30,7 @@ const Backend = {
   pollInFlight: null,
   pollGeneration: 0,
   downloadTag: "",
+  downloadOperation: "",
 
   init() {
     const pick = document.getElementById("be-pick");
@@ -78,9 +79,11 @@ const Backend = {
     this.refresh().then(() => this.restoreDownloadState());
   },
 
-  downloadActive(tag, generation = this._downloadSeq) {
+  downloadActive(tag, generation = this._downloadSeq, operationId = "") {
+    const operationMatches = !operationId || !this.downloadOperation
+      || operationId === this.downloadOperation;
     return generation === this._downloadSeq
-      && this.downloading && this.downloadTag === tag;
+      && this.downloading && this.downloadTag === tag && operationMatches;
   },
 
   downloadModalOpen(tag) {
@@ -88,18 +91,19 @@ const Backend = {
       && this.modalOperation === "download" && this.modalTag === tag;
   },
 
-  finishDownload(tag, generation) {
-    if (generation !== this._downloadSeq || this.downloadTag !== tag) return false;
+  finishDownload(tag, generation, operationId = "") {
+    if (!this.downloadActive(tag, generation, operationId)) return false;
     this.stopPoll();
     this.downloading = false;
     this.downloadTag = "";
+    this.downloadOperation = "";
     return true;
   },
 
-  downloadFailed(tag, generation, message, title = "Download failed") {
-    if (!this.downloadActive(tag, generation)) return;
+  downloadFailed(tag, generation, message, title = "Download failed", operationId = "") {
+    if (!this.downloadActive(tag, generation, operationId)) return;
     const showModal = this.downloadModalOpen(tag);
-    if (!this.finishDownload(tag, generation)) return;
+    if (!this.finishDownload(tag, generation, operationId)) return;
     if (showModal) this.modalFail(message, title, "download", tag);
     else {
       UI.toast(message, "err");
@@ -107,10 +111,10 @@ const Backend = {
     }
   },
 
-  downloadSucceeded(tag, generation) {
-    if (!this.downloadActive(tag, generation)) return;
+  downloadSucceeded(tag, generation, operationId = "") {
+    if (!this.downloadActive(tag, generation, operationId)) return;
     const showModal = this.downloadModalOpen(tag);
-    if (!this.finishDownload(tag, generation)) return;
+    if (!this.finishDownload(tag, generation, operationId)) return;
     if (showModal) {
       this.openModal({
         kind: "progress",
@@ -141,6 +145,7 @@ const Backend = {
       const generation = ++this._downloadSeq;
       this.downloading = true;
       this.downloadTag = tag;
+      this.downloadOperation = String(d.download_operation || "");
       this.openModal({ kind: "progress", title: `Downloading ${tag}…`,
         status: "download in progress", okLabel: "", operation: "download", tag });
       this.startPoll(tag, generation);
@@ -467,8 +472,14 @@ const Backend = {
   },
 
   async startDownload(tag, fromButton) {
+    if (this.downloading || this.applying) {
+      UI.toast("another backend operation is already active", "warn");
+      return;
+    }
     this.closeModal();
     const generation = ++this._downloadSeq;
+    const operationId = `web-${Date.now().toString(36)}-${generation.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    this.downloadOperation = operationId;
     this.openModal({ kind: "progress", title: `Downloading ${tag}…`, status: "contacting the release server", okLabel: "",
       operation: "download", tag });
     this.downloading = true;
@@ -479,17 +490,18 @@ const Backend = {
     // the modal instead of spinning forever (#59).
     this.startPoll(tag, generation);
     try {
-      const res = await API.post("/api/backend/download", { tag });
-      if (!this.downloadActive(tag, generation)) return;
+      const res = await API.post("/api/backend/download", { tag, operation_id: operationId });
+      if (!this.downloadActive(tag, generation, operationId)) return;
       if (!res || res.ok === false) {
         this.downloadFailed(tag, generation,
-          (res && res.error) || "download could not start", "Download failed");
+          (res && res.error) || "download could not start", "Download failed", operationId);
         return;
       }
+      if (res.operation_id) this.downloadOperation = String(res.operation_id);
       // progress + completion arrive over the websocket (poll = fallback)
     } catch (e) {
-      if (!this.downloadActive(tag, generation)) return;
-      this.downloadFailed(tag, generation, `download could not start: ${e}`, "Download failed");
+      if (!this.downloadActive(tag, generation, operationId)) return;
+      this.downloadFailed(tag, generation, `download could not start: ${e}`, "Download failed", operationId);
     }
   },
 
@@ -618,6 +630,10 @@ const Backend = {
   },
 
   async startApply(dir, tag) {
+    if (this.downloading || this.applying) {
+      UI.toast("another backend operation is already active", "warn");
+      return;
+    }
     this.closeModal();
     const my = ++this._applySeq;
     this.openModal({ kind: "progress", title: `Updating to ${tag}…`, status: "stopping the server, installing the build", okLabel: "",
@@ -760,16 +776,19 @@ const Backend = {
     if (msg.type === "llama.update.progress") {
       const p = data;
       const tag = String(p.tag || "");
+      const operationId = String(p.operation_id || "");
       const pct = p.percent != null ? ` · ${p.percent}%` : "";
       const mb = p.total ? `${(p.done / 1048576).toFixed(0)} / ${(p.total / 1048576).toFixed(0)} MB` : "";
       const label = p.stage === "cuda-runtime" ? "CUDA runtime DLLs" : tag;
       const text = `downloading ${label} ${mb}${pct}`;
-      if (this.downloadModalOpen(tag) && this.downloadActive(tag, this._downloadSeq)) {
-        const el = document.getElementById("be-modal-status");
+      const active = this.downloadActive(tag, this._downloadSeq, operationId);
+      if (active) {
+        const el = this.downloadModalOpen(tag)
+          ? document.getElementById("be-modal-status")
+          : document.getElementById("be-status");
         if (el) el.textContent = text;
-      } else if (!this.modalOpen || this.modalOperation !== "download") {
-        // e.g. the CUDA runtime repair (no modal) — surface it on the card,
-        // but never overwrite a different operation's progress modal.
+      } else if (!this.downloading && !(this.modalOpen && this.modalOperation === "download")) {
+        // Background auto-downloads and CUDA repair still update the card.
         const st = document.getElementById("be-status");
         if (st) st.textContent = text;
       }
@@ -777,21 +796,25 @@ const Backend = {
     }
     if (msg.type !== "llama.update.failed" && msg.type !== "llama.update.downloaded") return;
     const tag = String(data.tag || "");
+    const operationId = String(data.operation_id || "");
     const generation = this._downloadSeq;
-    if (this.downloadActive(tag, generation)) {
+    if (this.downloadActive(tag, generation, operationId)) {
       if (msg.type === "llama.update.failed") {
         this.downloadFailed(tag, generation,
-          data.error ? `${tag ? tag + " — " : ""}${data.error}` : "download failed");
+          data.error ? `${tag ? tag + " — " : ""}${data.error}` : "download failed",
+          "Download failed", operationId);
       } else {
-        this.downloadSucceeded(tag, generation);
+        this.downloadSucceeded(tag, generation, operationId);
       }
       return;
     }
     // A terminal event for an old/dismissed operation must not reopen a
-    // success modal or leave its reconciliation interval alive.  If another
-    // download operation or modal owns the UI, ignore the event outright.
+    // success modal or leave its reconciliation interval alive. If another
+    // operation owns the UI, only its own events may stop the poll.
     if (this.downloading || (this.modalOpen && this.modalOperation === "download")) {
-      if (this.downloadTag === tag) this.stopPoll();
+      if (!operationId || operationId === this.downloadOperation) {
+        if (this.downloadTag === tag) this.stopPoll();
+      }
       return;
     }
     // Background auto-downloads still get a toast and a fresh card snapshot.
@@ -891,6 +914,7 @@ const Backend = {
       this.downloading = false;
       this.applying = false;
       this.downloadTag = "";
+      this.downloadOperation = "";
     }
     this.modalOpen = false;
     this.modalKind = "";

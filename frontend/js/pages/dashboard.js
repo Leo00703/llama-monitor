@@ -310,24 +310,26 @@ const Dashboard = {
       }
       return `'${s.replace(/'/g, "'\"'\"'")}'`;
     }
+    // Simple Windows argv elements need no quotes. Leaving them unquoted
+    // avoids the legacy native binder's trailing-backslash ambiguity while
+    // preserving ordinary executable paths and flags.
+    const windowsUnquoted = /^[A-Za-z0-9_./:\\-]+$/;
     if (shell === "powershell") {
+      if (windowsUnquoted.test(s)) return s;
       // Backtick is PowerShell's escape character; escape it before `$` so
       // expansions cannot be introduced by the escaping itself. Embedded
-      // quotes and controls are refused: PowerShell's native-command binder
-      // and the Windows CRT argv parser do not share one safe escaping rule.
-      if (/[\x00-\x1f\x7f\u2028\u2029"]/.test(s)) return null;
+      // quotes, controls, and quoted trailing backslashes are refused:
+      // legacy PowerShell and the Windows CRT do not share one safe rule.
+      if (/[\x00-\x1f\x7f\u2028\u2029"]/.test(s) || /\\+$/.test(s)) return null;
       const escaped = s.replace(/`/g, "``").replace(/\$/g, "`$");
-      // A trailing backslash run precedes the closing quote in the native
-      // Windows command line. Double it so that quote closes the argument.
-      const windows = escaped.replace(/\\+$/, (run) => run + run);
-      return `"${windows}"`;
+      return `"${escaped}"`;
     }
     // cmd.exe expands %var% and !var! even inside double quotes and gives
     // several metacharacters special meaning around quotes. Refuse those
     // arguments instead of copying a command with different semantics.
-    if (/[\x00-\x1f\x7f\u2028\u2029%!"^&|<>()]/.test(s)) return null;
-    const windows = s.replace(/\\+$/, (run) => run + run);
-    return `"${windows}"`;
+    if (windowsUnquoted.test(s)) return s;
+    if (/[\x00-\x1f\x7f\u2028\u2029%!"^&|<>()]/.test(s) || /\\+$/.test(s)) return null;
+    return `"${s}"`;
   },
 
   setPreviewButtonLabel(label) {

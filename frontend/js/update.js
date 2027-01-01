@@ -46,7 +46,7 @@ const Update = (() => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
-      const res = await fetch("/api/health", {
+      const res = await fetch(panelUrl("/api/health"), {
         signal: ctrl.signal,
         headers: { Accept: "application/json" },
       });
